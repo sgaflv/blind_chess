@@ -3,7 +3,8 @@
 //! Russian lines address the player informally ("ты", as with a child) and
 //! avoid past-tense verbs about the player, whose gender is unknown.
 
-use crate::board::{Color, Kind};
+use crate::board::{Color, Kind, square_name};
+use crate::coach::{Hang, Reason};
 use crate::game::Outcome;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +29,12 @@ fn ru_piece(kind: Kind) -> (&'static str, &'static str, bool) {
 fn ru_your(kind: Kind) -> String {
     let (nom, _, fem) = ru_piece(kind);
     format!("{} {nom}", if fem { "твоя" } else { "твой" })
+}
+
+/// "мой конь" / "моя ладья".
+fn ru_my(kind: Kind) -> String {
+    let (nom, _, fem) = ru_piece(kind);
+    format!("{} {nom}", if fem { "моя" } else { "мой" })
 }
 
 /// Accusative with a possessive stem: "мо" gives "моего коня" / "мою ладью".
@@ -136,31 +143,97 @@ impl Lang {
         }
     }
 
-    pub fn inaccuracy(self, best: &str) -> String {
+    pub fn slightly_better(self, best: &str) -> String {
         match self {
-            Lang::En => format!("Hmm, {best} would have been a bit better."),
-            Lang::Ru => format!("Хм, ход {best} был бы немного лучше."),
+            Lang::En => format!("{best} would have been a bit better."),
+            Lang::Ru => format!("Ход {best} был бы немного лучше."),
         }
     }
 
-    pub fn can_be_captured(self, kind: Kind, square: &str, best: &str) -> String {
+    pub fn better_was(self, best: &str) -> String {
         match self {
-            Lang::En => format!("Your {} on {square} can be captured. {best} was better.", kind.name()),
-            Lang::Ru => format!("{} на {square} можно взять. Ход {best} был лучше.", capitalize(&ru_your(kind))),
+            Lang::En => format!("{best} was better."),
+            Lang::Ru => format!("Лучше было {best}."),
         }
     }
 
-    pub fn much_better(self, best: &str) -> String {
-        match self {
-            Lang::En => format!("{best} was much better."),
-            Lang::Ru => format!("Ход {best} был гораздо лучше."),
+    /// Explains a weak move to the player.
+    pub fn reason(self, reason: &Reason) -> String {
+        let ru = self == Lang::Ru;
+        match reason {
+            Reason::AllowsMate(1) => self.t("Now I can checkmate you in one move!", "Теперь я могу поставить тебе мат в один ход!").to_owned(),
+            Reason::AllowsMate(n) if ru => format!("Теперь я могу поставить тебе мат в {n} {}!", ru_moves(*n)),
+            Reason::AllowsMate(n) => format!("Now I can checkmate you in {n} moves!"),
+            Reason::Hangs { kind, sq, attacker, how, defended } => {
+                let sq = square_name(*sq);
+                let (kind, attacker) = (*kind, *attacker);
+                if *defended {
+                    // Protected, but by a more valuable piece: the trade loses.
+                    let still = *how == Hang::Left;
+                    return match self {
+                        Lang::En => format!(
+                            "My {} can {}take your {} on {sq}, and a {} is worth less than a {}.",
+                            attacker.name(),
+                            if still { "still " } else { "" },
+                            kind.name(),
+                            attacker.name(),
+                            kind.name()
+                        ),
+                        Lang::Ru => format!(
+                            "{} {}может забрать {} на {sq}, а {} стоит меньше, чем {}.",
+                            capitalize(&ru_my(attacker)),
+                            if still { "всё ещё " } else { "" },
+                            ru_acc("тво", kind),
+                            ru_piece(attacker).0,
+                            ru_piece(kind).0
+                        ),
+                    };
+                }
+                match self {
+                    Lang::En => {
+                        let lead = match how {
+                            Hang::Moved => format!("Your {} on {sq} has no protection", kind.name()),
+                            Hang::Left => format!("Your {} on {sq} is still under attack", kind.name()),
+                            Hang::Exposed => format!("Now your {} on {sq} has no protection", kind.name()),
+                        };
+                        format!("{lead} - my {} can take it.", attacker.name())
+                    }
+                    Lang::Ru => {
+                        let lead = match how {
+                            Hang::Moved => format!("{} на {sq} без защиты", capitalize(&ru_your(kind))),
+                            Hang::Left => format!("{} на {sq} всё ещё под ударом", capitalize(&ru_your(kind))),
+                            Hang::Exposed => format!("Теперь {} на {sq} без защиты", ru_your(kind)),
+                        };
+                        let it = if ru_piece(kind).2 { "её" } else { "его" };
+                        format!("{lead} — {} может {it} забрать.", ru_my(attacker))
+                    }
+                }
+            }
+            Reason::Fork { attacker, targets: [a, b], reply } => match self {
+                Lang::En => format!("Now my {} can attack your {} and your {} at once with {reply}.", attacker.name(), a.name(), b.name()),
+                Lang::Ru => format!(
+                    "Теперь {} может напасть сразу на {} и {} ходом {}.",
+                    ru_my(*attacker),
+                    ru_acc("тво", *a),
+                    ru_acc("тво", *b),
+                    self.san(reply)
+                ),
+            },
+            Reason::MissedCapture { kind, sq } => match self {
+                Lang::En => format!("You could have taken my {} on {}.", kind.name(), square_name(*sq)),
+                Lang::Ru => format!("Можно было забрать {} на {}.", ru_acc("мо", *kind), square_name(*sq)),
+            },
+            Reason::Threat { reply } => match self {
+                Lang::En => format!("Now I have a strong move: {reply}."),
+                Lang::Ru => format!("Теперь у меня есть сильный ход: {}.", self.san(reply)),
+            },
         }
     }
 
     pub fn mistake(self) -> &'static [&'static str] {
         match self {
-            Lang::En => &["Careful, that's a mistake.", "Hmm, that's not the best."],
-            Lang::Ru => &["Осторожно, это ошибка.", "Хм, это не лучший ход."],
+            Lang::En => &["Careful, that's a mistake.", "That's not the best move."],
+            Lang::Ru => &["Осторожно, это ошибка.", "Это не лучший ход."],
         }
     }
 
@@ -466,7 +539,16 @@ mod tests {
         assert_eq!(Lang::Ru.won_piece(Kind::Rook), "Отлично, ты забираешь мою ладью!");
         assert_eq!(Lang::Ru.i_take(Kind::Knight, "c3", "Сxc3"), "Я беру твоего коня на c3 (Сxc3).");
         assert_eq!(Lang::Ru.under_attack(Kind::Queen, "d4"), "Осторожно: твой ферзь на d4 под ударом!");
-        assert!(Lang::Ru.can_be_captured(Kind::Pawn, "e4", "d5").starts_with("Твоя пешка на e4"));
+        let hangs = |kind, how, defended| Reason::Hangs { kind, sq: 28, attacker: Kind::Pawn, how, defended };
+        assert_eq!(Lang::Ru.reason(&hangs(Kind::Rook, Hang::Moved, false)), "Твоя ладья на e4 без защиты — моя пешка может её забрать.");
+        assert_eq!(Lang::Ru.reason(&hangs(Kind::Knight, Hang::Exposed, false)), "Теперь твой конь на e4 без защиты — моя пешка может его забрать.");
+        assert_eq!(
+            Lang::Ru.reason(&hangs(Kind::Queen, Hang::Moved, true)),
+            "Моя пешка может забрать твоего ферзя на e4, а пешка стоит меньше, чем ферзь."
+        );
+        let fork = Reason::Fork { attacker: Kind::Knight, targets: [Kind::King, Kind::Rook], reply: "Nc7+".into() };
+        assert_eq!(Lang::Ru.reason(&fork), "Теперь мой конь может напасть сразу на твоего короля и твою ладью ходом Кc7+.");
+        assert_eq!(Lang::Ru.reason(&Reason::AllowsMate(2)), "Теперь я могу поставить тебе мат в 2 хода!");
         assert_eq!(Lang::Ru.mate_in(2), "Ты можешь поставить мне мат в 2 хода! Найдёшь?");
         assert_eq!(Lang::Ru.mate_in(5), "Ты можешь поставить мне мат в 5 ходов! Найдёшь?");
     }

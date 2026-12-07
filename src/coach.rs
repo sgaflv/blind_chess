@@ -122,17 +122,101 @@ pub fn threatened_pieces(pos: &Position, color: Color) -> Vec<(Square, Kind)> {
     let mut out: Vec<(Square, Kind)> = (0..64)
         .filter_map(|s| pos.board[s].filter(|p| p.color == color).map(|p| (s, p.kind)))
         .filter(|&(_, k)| k != Kind::Pawn && k != Kind::King)
-        .filter(|&(s, k)| {
-            let cheapest = pos
-                .attackers(s, color.opp())
-                .iter()
-                .filter_map(|&a| pos.board[a].map(|p| value(p.kind)))
-                .min();
-            cheapest.is_some_and(|c| c < value(k) || !pos.is_attacked(s, color))
-        })
+        .filter(|&(s, _)| can_be_won(pos, s))
         .collect();
     out.sort_by_key(|&(_, k)| -value(k));
     out
+}
+
+/// How a piece came to be lost (see `Reason::Hangs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hang {
+    /// The piece that just moved can be taken.
+    Moved,
+    /// The piece was already under attack and was left there.
+    Left,
+    /// The move took away the piece's protection.
+    Exposed,
+}
+
+/// Why the player's move was worse than the best one, in terms a beginner
+/// can follow. Squares and moves are from the position after the move.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Reason {
+    /// Now the computer can checkmate in this many moves.
+    AllowsMate(i32),
+    /// The computer can win the piece `kind` on `sq` with its `attacker`.
+    Hangs { kind: Kind, sq: Square, attacker: Kind, how: Hang, defended: bool },
+    /// The computer's `reply` with its `attacker` hits two pieces at once.
+    Fork { attacker: Kind, targets: [Kind; 2], reply: String },
+    /// The best move would have taken the computer's `kind` on `sq`.
+    MissedCapture { kind: Kind, sq: Square },
+    /// No simple story: name the computer's strong reply.
+    Threat { reply: String },
+}
+
+/// Finds out why `mv` was worse than `best_mv`, by looking at the
+/// computer's best reply and at what the best move would have done.
+fn explain(before: &Position, mv: Move, after: &Position, best_mv: Move, history: &[u64], stop: &AtomicBool) -> Option<Reason> {
+    let me = before.side;
+    let mut hist = history.to_vec();
+    hist.push(after.hash());
+    let replies = engine::analyze(after, &hist, COACH_DEPTH - 1, COACH_TIME / 2, stop);
+    let first = replies.first().copied();
+    if let Some((reply, score)) = first {
+        if let Some(n) = mate_in(score).filter(|&n| n > 0) {
+            return Some(Reason::AllowsMate(n));
+        }
+        if let (Some(victim), Some(attacker)) = (after.board[reply.to].map(|p| p.kind), after.board[reply.from].map(|p| p.kind)) {
+            let sq = reply.to;
+            let defended = after.is_attacked(sq, me);
+            if !defended || value(attacker) < value(victim) {
+                let how = if sq == mv.to {
+                    Hang::Moved
+                } else if before.board[sq].is_some_and(|p| p.color == me) && can_be_won(before, sq) {
+                    Hang::Left
+                } else {
+                    Hang::Exposed
+                };
+                return Some(Reason::Hangs { kind: victim, sq, attacker, how, defended });
+            }
+        }
+        if let Some(fork) = find_fork(after, reply, me) {
+            return Some(fork);
+        }
+    }
+    if let Some(kind) = captured_piece(before, best_mv)
+        && captured_piece(before, mv).is_none_or(|k| value(k) < value(kind))
+    {
+        return Some(Reason::MissedCapture { kind, sq: best_mv.to });
+    }
+    first.map(|(reply, _)| Reason::Threat { reply: after.san(reply) })
+}
+
+/// Whether `reply` attacks two or more of `me`'s pieces (other than pawns)
+/// that it could win: the king, or pieces worth more or left unprotected.
+fn find_fork(after: &Position, reply: Move, me: Color) -> Option<Reason> {
+    let attacker = after.board[reply.from]?.kind;
+    let pos = after.make_move(reply);
+    let worth = |k: Kind| if k == Kind::King { 10_000 } else { value(k) };
+    let mut targets: Vec<Kind> = (0..64)
+        .filter_map(|s| pos.board[s].filter(|p| p.color == me && p.kind != Kind::Pawn).map(|p| (s, p.kind)))
+        .filter(|&(s, k)| pos.attackers(s, me.opp()).contains(&reply.to) && (worth(k) > value(attacker) || !pos.is_attacked(s, me)))
+        .map(|(_, k)| k)
+        .collect();
+    if targets.len() < 2 {
+        return None;
+    }
+    targets.sort_by_key(|&k| -worth(k));
+    Some(Reason::Fork { attacker, targets: [targets[0], targets[1]], reply: after.san(reply) })
+}
+
+/// Whether the opponent of the piece on `s` can win it: it is attacked and
+/// either unprotected or attacked by a cheaper piece.
+fn can_be_won(pos: &Position, s: Square) -> bool {
+    let Some(piece) = pos.board[s] else { return false };
+    let cheapest = pos.attackers(s, piece.color.opp()).iter().filter_map(|&a| pos.board[a].map(|p| value(p.kind))).min();
+    cheapest.is_some_and(|c| c < value(piece.kind) || !pos.is_attacked(s, piece.color))
 }
 
 fn judge_move(
@@ -197,28 +281,23 @@ fn judge_move(
                 return;
             }
         }
-        "inaccuracy" => {
-            if rng.next_f64() < 0.7 {
-                lang.inaccuracy(&best_san)
-            } else {
-                return;
-            }
-        }
         _ => {
-            let in_danger = threatened_pieces(&after, before.side).first().copied();
-            let why = match in_danger {
-                Some((s, k)) => {
-                    summary.warned.push(s);
-                    lang.can_be_captured(k, &square_name(s), &best_san)
-                }
-                None => lang.much_better(&best_san),
+            let reason = explain(before, mv, &after, best_mv, history, stop)
+                // Naming my reply explains little for a small slip.
+                .filter(|r| quality != "inaccuracy" || !matches!(r, Reason::Threat { .. }));
+            if let Some(Reason::Hangs { sq, .. }) = reason {
+                summary.warned.push(sq);
+            }
+            let why = match &reason {
+                Some(r) => format!("{} {}", lang.reason(r), lang.better_was(&best_san)),
+                None if quality == "inaccuracy" => lang.slightly_better(&best_san),
+                None => lang.better_was(&best_san),
             };
-            let opener = if quality == "mistake" {
-                pick(rng, lang.mistake())
-            } else {
-                pick(rng, lang.blunder())
-            };
-            format!("{opener} {why} {}", lang.try_undo())
+            match quality {
+                "inaccuracy" => why,
+                "mistake" => format!("{} {why} {}", pick(rng, lang.mistake()), lang.try_undo()),
+                _ => format!("{} {why} {}", pick(rng, lang.blunder()), lang.try_undo()),
+            }
         }
     };
     let tone = match quality {
