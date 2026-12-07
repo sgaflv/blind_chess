@@ -2,6 +2,7 @@
 name = "blind_chess"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 macroquad = "0.4"
