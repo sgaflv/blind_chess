@@ -92,6 +92,17 @@ fn shapes(kind: Kind) -> (&'static [Shape], &'static [Detail]) {
 }
 
 /// Draws `piece` filling the square whose top-left corner is (x, y).
+/// A hidden piece: a plain grey silhouette that shows something stands on
+/// the square, but not what.
+pub fn draw_shadow(x: f32, y: f32, size: f32) {
+    let cx = x + size / 2.0;
+    let color = Color::new(0.30, 0.30, 0.34, 0.85);
+    // The parts don't overlap, so the translucent color stays even.
+    draw_circle(cx, y + 0.34 * size, 0.12 * size, color);
+    draw_triangle(vec2(cx, y + 0.47 * size), vec2(cx - 0.20 * size, y + 0.76 * size), vec2(cx + 0.20 * size, y + 0.76 * size), color);
+    draw_rectangle(x + 0.22 * size, y + 0.77 * size, 0.56 * size, 0.10 * size, color);
+}
+
 pub fn draw_piece(piece: Piece, x: f32, y: f32, size: f32) {
     let (fill, outline, detail) = match piece.color {
         Side::White => (Color::from_rgba(250, 248, 240, 255), Color::from_rgba(25, 25, 25, 255), Color::from_rgba(40, 40, 40, 255)),

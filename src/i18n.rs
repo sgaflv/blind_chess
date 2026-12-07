@@ -5,6 +5,7 @@
 
 use crate::board::{Color, Kind, square_name};
 use crate::coach::{Hang, Reason};
+use crate::fog::Fog;
 use crate::game::Outcome;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,26 +167,36 @@ impl Lang {
             Reason::AllowsMate(n) => format!("Now I can checkmate you in {n} moves!"),
             Reason::Hangs { kind, sq, attacker, how, defended } => {
                 let sq = square_name(*sq);
-                let (kind, attacker) = (*kind, *attacker);
+                let kind = *kind;
+                let still = *how == Hang::Left;
                 if *defended {
                     // Protected, but by a more valuable piece: the trade loses.
-                    let still = *how == Hang::Left;
-                    return match self {
-                        Lang::En => format!(
+                    return match (self, attacker) {
+                        (Lang::En, Some(a)) => format!(
                             "My {} can {}take your {} on {sq}, and a {} is worth less than a {}.",
-                            attacker.name(),
+                            a.name(),
                             if still { "still " } else { "" },
                             kind.name(),
-                            attacker.name(),
+                            a.name(),
                             kind.name()
                         ),
-                        Lang::Ru => format!(
+                        (Lang::En, None) => format!(
+                            "A cheaper piece of mine can {}take your {} on {sq}.",
+                            if still { "still " } else { "" },
+                            kind.name()
+                        ),
+                        (Lang::Ru, Some(a)) => format!(
                             "{} {}может забрать {} на {sq}, а {} стоит меньше, чем {}.",
-                            capitalize(&ru_my(attacker)),
+                            capitalize(&ru_my(*a)),
                             if still { "всё ещё " } else { "" },
                             ru_acc("тво", kind),
-                            ru_piece(attacker).0,
+                            ru_piece(*a).0,
                             ru_piece(kind).0
+                        ),
+                        (Lang::Ru, None) => format!(
+                            "{} на {sq} {}может забрать моя фигура подешевле.",
+                            capitalize(&ru_acc("тво", kind)),
+                            if still { "всё ещё " } else { "" }
                         ),
                     };
                 }
@@ -196,7 +207,10 @@ impl Lang {
                             Hang::Left => format!("Your {} on {sq} is still under attack", kind.name()),
                             Hang::Exposed => format!("Now your {} on {sq} has no protection", kind.name()),
                         };
-                        format!("{lead} - my {} can take it.", attacker.name())
+                        match attacker {
+                            Some(a) => format!("{lead} - my {} can take it.", a.name()),
+                            None => format!("{lead} - one of my pieces can take it."),
+                        }
                     }
                     Lang::Ru => {
                         let lead = match how {
@@ -205,27 +219,43 @@ impl Lang {
                             Hang::Exposed => format!("Теперь {} на {sq} без защиты", ru_your(kind)),
                         };
                         let it = if ru_piece(kind).2 { "её" } else { "его" };
-                        format!("{lead} — {} может {it} забрать.", ru_my(attacker))
+                        let who = attacker.map_or("моя фигура".to_owned(), ru_my);
+                        format!("{lead} — {who} может {it} забрать.")
                     }
                 }
             }
-            Reason::Fork { attacker, targets: [a, b], reply } => match self {
-                Lang::En => format!("Now my {} can attack your {} and your {} at once with {reply}.", attacker.name(), a.name(), b.name()),
-                Lang::Ru => format!(
+            Reason::Fork { by, targets: [a, b] } => match (self, by) {
+                (Lang::En, Some((k, reply))) => {
+                    format!("Now my {} can attack your {} and your {} at once with {reply}.", k.name(), a.name(), b.name())
+                }
+                (Lang::En, None) => format!("Now I have a move that attacks your {} and your {} at once.", a.name(), b.name()),
+                (Lang::Ru, Some((k, reply))) => format!(
                     "Теперь {} может напасть сразу на {} и {} ходом {}.",
-                    ru_my(*attacker),
+                    ru_my(*k),
                     ru_acc("тво", *a),
                     ru_acc("тво", *b),
                     self.san(reply)
                 ),
+                (Lang::Ru, None) => format!(
+                    "Теперь у меня есть ход, который нападает сразу на {} и {}.",
+                    ru_acc("тво", *a),
+                    ru_acc("тво", *b)
+                ),
             },
-            Reason::MissedCapture { kind, sq } => match self {
-                Lang::En => format!("You could have taken my {} on {}.", kind.name(), square_name(*sq)),
-                Lang::Ru => format!("Можно было забрать {} на {}.", ru_acc("мо", *kind), square_name(*sq)),
-            },
-            Reason::Threat { reply } => match self {
-                Lang::En => format!("Now I have a strong move: {reply}."),
-                Lang::Ru => format!("Теперь у меня есть сильный ход: {}.", self.san(reply)),
+            Reason::MissedCapture { kind, sq } => {
+                let sq = square_name(*sq);
+                match (self, kind) {
+                    (Lang::En, Some(k)) => format!("You could have taken my {} on {sq}.", k.name()),
+                    (Lang::En, None) => format!("You could have taken my piece on {sq}."),
+                    (Lang::Ru, Some(k)) => format!("Можно было забрать {} на {sq}.", ru_acc("мо", *k)),
+                    (Lang::Ru, None) => format!("Можно было забрать мою фигуру на {sq}."),
+                }
+            }
+            Reason::Threat { reply } => match (self, reply) {
+                (Lang::En, Some(r)) => format!("Now I have a strong move: {r}."),
+                (Lang::En, None) => "Now I have a strong move.".to_owned(),
+                (Lang::Ru, Some(r)) => format!("Теперь у меня есть сильный ход: {}.", self.san(r)),
+                (Lang::Ru, None) => "Теперь у меня есть сильный ход.".to_owned(),
             },
         }
     }
@@ -403,6 +433,28 @@ impl Lang {
         self.t("Language: English.", "Язык: русский.")
     }
 
+    pub fn fog_button(self, fog: Fog) -> &'static str {
+        match fog {
+            Fog::Off => self.t("Mode: normal", "Режим: обычный"),
+            Fog::Blind => self.t("Mode: blind", "Режим: вслепую"),
+            Fog::Flashlight => self.t("Mode: blind + flashlight", "Режим: вслепую с фонариком"),
+        }
+    }
+
+    pub fn fog_explained(self, fog: Fog) -> &'static str {
+        match fog {
+            Fog::Off => self.t("Normal mode: all pieces are visible.", "Обычный режим: все фигуры видны."),
+            Fog::Blind => self.t(
+                "Blind mode: my pieces hide in the shadows. You only see my last move - remember where everything is!",
+                "Режим вслепую: мои фигуры прячутся в тени. Ты видишь только мой последний ход — запоминай, где что стоит!",
+            ),
+            Fog::Flashlight => self.t(
+                "Flashlight: the squares your pieces reach light up, and you can see my pieces on them.",
+                "Фонарик: клетки, куда достают твои фигуры, подсвечены, и на них видны мои фигуры.",
+            ),
+        }
+    }
+
     pub fn voice_button(self, on: bool) -> &'static str {
         match (self, on) {
             (Lang::En, true) => "Voice: on",
@@ -539,15 +591,19 @@ mod tests {
         assert_eq!(Lang::Ru.won_piece(Kind::Rook), "Отлично, ты забираешь мою ладью!");
         assert_eq!(Lang::Ru.i_take(Kind::Knight, "c3", "Сxc3"), "Я беру твоего коня на c3 (Сxc3).");
         assert_eq!(Lang::Ru.under_attack(Kind::Queen, "d4"), "Осторожно: твой ферзь на d4 под ударом!");
-        let hangs = |kind, how, defended| Reason::Hangs { kind, sq: 28, attacker: Kind::Pawn, how, defended };
+        let hangs = |kind, how, defended| Reason::Hangs { kind, sq: 28, attacker: Some(Kind::Pawn), how, defended };
         assert_eq!(Lang::Ru.reason(&hangs(Kind::Rook, Hang::Moved, false)), "Твоя ладья на e4 без защиты — моя пешка может её забрать.");
         assert_eq!(Lang::Ru.reason(&hangs(Kind::Knight, Hang::Exposed, false)), "Теперь твой конь на e4 без защиты — моя пешка может его забрать.");
         assert_eq!(
             Lang::Ru.reason(&hangs(Kind::Queen, Hang::Moved, true)),
             "Моя пешка может забрать твоего ферзя на e4, а пешка стоит меньше, чем ферзь."
         );
-        let fork = Reason::Fork { attacker: Kind::Knight, targets: [Kind::King, Kind::Rook], reply: "Nc7+".into() };
+        let fork = Reason::Fork { by: Some((Kind::Knight, "Nc7+".into())), targets: [Kind::King, Kind::Rook] };
         assert_eq!(Lang::Ru.reason(&fork), "Теперь мой конь может напасть сразу на твоего короля и твою ладью ходом Кc7+.");
+        let hidden = Reason::Hangs { kind: Kind::Queen, sq: 28, attacker: None, how: Hang::Left, defended: true };
+        assert_eq!(Lang::Ru.reason(&hidden), "Твоего ферзя на e4 всё ещё может забрать моя фигура подешевле.");
+        let hidden = Reason::Hangs { kind: Kind::Rook, sq: 28, attacker: None, how: Hang::Moved, defended: false };
+        assert_eq!(Lang::Ru.reason(&hidden), "Твоя ладья на e4 без защиты — моя фигура может её забрать.");
         assert_eq!(Lang::Ru.reason(&Reason::AllowsMate(2)), "Теперь я могу поставить тебе мат в 2 хода!");
         assert_eq!(Lang::Ru.mate_in(2), "Ты можешь поставить мне мат в 2 хода! Найдёшь?");
         assert_eq!(Lang::Ru.mate_in(5), "Ты можешь поставить мне мат в 5 ходов! Найдёшь?");

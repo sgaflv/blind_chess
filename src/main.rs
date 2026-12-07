@@ -1,6 +1,7 @@
 mod board;
 mod coach;
 mod engine;
+mod fog;
 mod game;
 mod i18n;
 mod render;
@@ -10,6 +11,7 @@ use board::{Color as Side, Kind, Move, Piece, Position, Square, file_of, rank_of
 use coach::{Comment, Summary, Tone, TurnReply, TurnRequest};
 use engine::{MAX_LEVEL, MIN_LEVEL, Rng};
 use game::{Game, Outcome};
+use fog::Fog;
 use i18n::Lang;
 use speech::Speaker;
 use macroquad::prelude::*;
@@ -113,6 +115,7 @@ enum Action {
     Flip,
     ToggleCoach,
     ToggleLang,
+    CycleFog,
     ToggleVoice,
     Repeat,
     LevelDown,
@@ -142,6 +145,7 @@ struct App {
     level: u8,
     coach_on: bool,
     lang: Lang,
+    fog: Fog,
     voice_on: bool,
     speaker: Speaker,
     /// What was said since the player's last action, for Repeat.
@@ -166,6 +170,7 @@ impl App {
             level: DEFAULT_LEVEL,
             coach_on: true,
             lang: Lang::Ru,
+            fog: Fog::Off,
             voice_on: false,
             speaker: Speaker::new(),
             spoken: Vec::new(),
@@ -210,7 +215,7 @@ impl App {
     }
 
     fn buttons(&self) -> Vec<(Action, Rect, String)> {
-        let (y0, h, row, gap) = (124.0, 38.0, 46.0, 8.0);
+        let (y0, h, row, gap) = (124.0, 34.0, 42.0, 8.0);
         let half = (PANEL_W - gap) / 2.0;
         let left = |r: f32| Rect::new(PANEL_X, y0 + r * row, half, h);
         let right = |r: f32| Rect::new(PANEL_X + half + gap, y0 + r * row, half, h);
@@ -221,12 +226,13 @@ impl App {
             (Action::NewAsBlack, right(0.0), l.play_as(Side::Black).to_owned()),
             (Action::Undo, left(1.0), l.undo().to_owned()),
             (Action::Hint, right(1.0), l.hint().to_owned()),
-            (Action::Flip, left(2.0), l.flip().to_owned()),
-            (Action::ToggleCoach, right(2.0), l.coach_button(self.coach_on).to_owned()),
-            (Action::ToggleVoice, left(3.0), l.voice_button(self.voice_on).to_owned()),
-            (Action::Repeat, right(3.0), l.repeat().to_owned()),
-            (Action::LevelDown, Rect::new(PANEL_X, y0 + 4.0 * row, 44.0, h), "-".to_owned()),
-            (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 4.0 * row, 44.0, h), "+".to_owned()),
+            (Action::CycleFog, Rect::new(PANEL_X, y0 + 2.0 * row, PANEL_W, h), l.fog_button(self.fog).to_owned()),
+            (Action::Flip, left(3.0), l.flip().to_owned()),
+            (Action::ToggleCoach, right(3.0), l.coach_button(self.coach_on).to_owned()),
+            (Action::ToggleVoice, left(4.0), l.voice_button(self.voice_on).to_owned()),
+            (Action::Repeat, right(4.0), l.repeat().to_owned()),
+            (Action::LevelDown, Rect::new(PANEL_X, y0 + 5.0 * row, 44.0, h), "-".to_owned()),
+            (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 5.0 * row, 44.0, h), "+".to_owned()),
         ]
     }
 
@@ -343,6 +349,7 @@ impl App {
             human: self.human,
             level: self.level,
             lang: self.lang,
+            fog: self.fog,
             human_move,
             pos: self.game.pos,
             history: self.game.hashes().to_vec(),
@@ -461,15 +468,46 @@ impl App {
         }
     }
 
+    /// Whether the computer's pieces are hidden right now (blind modes,
+    /// until the game ends).
+    fn fog_active(&self) -> bool {
+        self.fog != Fog::Off && self.game.outcome().is_none()
+    }
+
+    /// Squares whose pieces the player can see: in the blind modes, their
+    /// own pieces, what the flashlight reaches, and the computer's last move.
+    fn visible(&self) -> [bool; 64] {
+        if !self.fog_active() {
+            return [true; 64];
+        }
+        let pos = &self.game.pos;
+        let mut seen = self.fog.sees(pos, self.human);
+        if pos.side == self.human
+            && let Some(m) = self.game.last_move()
+        {
+            seen[m.to] = true;
+        }
+        seen
+    }
+
+    /// The move list. In the blind modes the computer's moves are hidden,
+    /// except its latest one, which the board shows anyway.
     fn move_text(&self) -> String {
-        self.game
+        let n = self.game.moves.len();
+        let human_white = self.human == Side::White;
+        let text: Vec<String> = self
+            .game
             .moves
-            .chunks(2)
+            .iter()
             .enumerate()
-            .map(|(i, pair)| {
-                let black = pair.get(1).map_or(String::new(), |p| format!(" {}", self.lang.san(&p.san)));
-                format!("{}.{}{}", i + 1, self.lang.san(&pair[0].san), black)
+            .map(|(i, m)| {
+                let computers = (i % 2 == 0) != human_white;
+                if computers && i + 1 != n && self.fog_active() { "?".to_owned() } else { self.lang.san(&m.san) }
             })
+            .collect();
+        text.chunks(2)
+            .enumerate()
+            .map(|(i, pair)| format!("{}.{}", i + 1, pair.join(" ")))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -499,6 +537,11 @@ impl App {
                                 self.voice_on = false;
                                 self.say(Tone::Info, self.lang.voice_missing());
                             }
+                        }
+                        Action::CycleFog => {
+                            self.hush();
+                            self.fog = self.fog.next();
+                            self.say(Tone::Info, self.lang.fog_explained(self.fog));
                         }
                         Action::ToggleVoice => self.toggle_voice(),
                         Action::Repeat => self.repeat(),
@@ -605,13 +648,26 @@ impl App {
             draw_label(&file_label, fx + SQ - 12.0, BOARD_BOTTOM - 5.0, 18.0, label_color((file + edge) % 2 == 1));
         }
 
+        if self.fog == Fog::Flashlight && self.fog_active() {
+            let lit = fog::lit(pos, self.human);
+            for s in (0..64).filter(|&s| lit[s]) {
+                let (x, y) = self.square_origin(s);
+                draw_rectangle(x, y, SQ, SQ, Color::new(1.0, 0.93, 0.55, 0.35));
+            }
+        }
+
+        let seen = self.visible();
         let dragged = if self.dragging { self.selected } else { None };
         for s in 0..64 {
             if let Some(p) = pos.board[s]
                 && dragged != Some(s)
             {
                 let (x, y) = self.square_origin(s);
-                render::draw_piece(p, x, y, SQ);
+                if seen[s] {
+                    render::draw_piece(p, x, y, SQ);
+                } else {
+                    render::draw_shadow(x, y, SQ);
+                }
             }
         }
 
@@ -661,7 +717,7 @@ impl App {
         let level_row = buttons.last().unwrap().1;
         let level = self.lang.level_line(self.level);
         let dims = measure(&level, 20.0);
-        draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + 25.0, 20.0, TEXT);
+        draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + level_row.h / 2.0 + 7.0, 20.0, TEXT);
 
         // Coach messages, newest at the bottom.
         let (box_top, box_bottom) = (level_row.y + level_row.h + 12.0, BOARD_BOTTOM - 92.0);

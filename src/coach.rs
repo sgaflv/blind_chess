@@ -5,6 +5,7 @@
 
 use crate::board::{Color, Kind, Move, Position, Square, square_name};
 use crate::engine::{self, Rng, mate_in, value};
+use crate::fog::Fog;
 use crate::i18n::Lang;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -44,6 +45,8 @@ pub struct TurnRequest {
     pub human: Color,
     pub level: u8,
     pub lang: Lang,
+    /// What the player can see: the coach doesn't name hidden pieces.
+    pub fog: Fog,
     /// The player's move and the position before it, if the player just moved.
     pub human_move: Option<(Position, Move)>,
     /// The current position.
@@ -80,7 +83,7 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
 
     if let Some((before, mv)) = req.human_move {
         let history_before = &req.history[..req.history.len().saturating_sub(1)];
-        judge_move(&before, mv, history_before, req.lang, &mut rng, &mut comments, &mut summary, stop);
+        judge_move(&before, mv, history_before, req.lang, req.fog, &mut rng, &mut comments, &mut summary, stop);
     }
 
     let mut reply = None;
@@ -141,24 +144,35 @@ pub enum Hang {
 
 /// Why the player's move was worse than the best one, in terms a beginner
 /// can follow. Squares and moves are from the position after the move.
+/// The computer's pieces are `None` when hidden from the player (blind mode).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Reason {
     /// Now the computer can checkmate in this many moves.
     AllowsMate(i32),
     /// The computer can win the piece `kind` on `sq` with its `attacker`.
-    Hangs { kind: Kind, sq: Square, attacker: Kind, how: Hang, defended: bool },
-    /// The computer's `reply` with its `attacker` hits two pieces at once.
-    Fork { attacker: Kind, targets: [Kind; 2], reply: String },
+    Hangs { kind: Kind, sq: Square, attacker: Option<Kind>, how: Hang, defended: bool },
+    /// The computer's reply (its piece and move) hits two pieces at once.
+    Fork { by: Option<(Kind, String)>, targets: [Kind; 2] },
     /// The best move would have taken the computer's `kind` on `sq`.
-    MissedCapture { kind: Kind, sq: Square },
+    MissedCapture { kind: Option<Kind>, sq: Square },
     /// No simple story: name the computer's strong reply.
-    Threat { reply: String },
+    Threat { reply: Option<String> },
 }
 
 /// Finds out why `mv` was worse than `best_mv`, by looking at the
 /// computer's best reply and at what the best move would have done.
-fn explain(before: &Position, mv: Move, after: &Position, best_mv: Move, history: &[u64], stop: &AtomicBool) -> Option<Reason> {
+fn explain(
+    before: &Position,
+    mv: Move,
+    after: &Position,
+    best_mv: Move,
+    history: &[u64],
+    fog: Fog,
+    stop: &AtomicBool,
+) -> Option<Reason> {
     let me = before.side;
+    let (seen_before, seen_after) = (fog.sees(before, me), fog.sees(after, me));
+    let visible = |s: Square| seen_after[s];
     let mut hist = history.to_vec();
     hist.push(after.hash());
     let replies = engine::analyze(after, &hist, COACH_DEPTH - 1, COACH_TIME / 2, stop);
@@ -178,24 +192,27 @@ fn explain(before: &Position, mv: Move, after: &Position, best_mv: Move, history
                 } else {
                     Hang::Exposed
                 };
+                let attacker = Some(attacker).filter(|_| visible(reply.from));
                 return Some(Reason::Hangs { kind: victim, sq, attacker, how, defended });
             }
         }
-        if let Some(fork) = find_fork(after, reply, me) {
-            return Some(fork);
+        if let Some((attacker, targets)) = find_fork(after, reply, me) {
+            let by = Some((attacker, after.san(reply))).filter(|_| visible(reply.from));
+            return Some(Reason::Fork { by, targets });
         }
     }
     if let Some(kind) = captured_piece(before, best_mv)
         && captured_piece(before, mv).is_none_or(|k| value(k) < value(kind))
     {
+        let kind = Some(kind).filter(|_| seen_before[best_mv.to]);
         return Some(Reason::MissedCapture { kind, sq: best_mv.to });
     }
-    first.map(|(reply, _)| Reason::Threat { reply: after.san(reply) })
+    first.map(|(reply, _)| Reason::Threat { reply: Some(after.san(reply)).filter(|_| visible(reply.from)) })
 }
 
 /// Whether `reply` attacks two or more of `me`'s pieces (other than pawns)
 /// that it could win: the king, or pieces worth more or left unprotected.
-fn find_fork(after: &Position, reply: Move, me: Color) -> Option<Reason> {
+fn find_fork(after: &Position, reply: Move, me: Color) -> Option<(Kind, [Kind; 2])> {
     let attacker = after.board[reply.from]?.kind;
     let pos = after.make_move(reply);
     let worth = |k: Kind| if k == Kind::King { 10_000 } else { value(k) };
@@ -208,7 +225,7 @@ fn find_fork(after: &Position, reply: Move, me: Color) -> Option<Reason> {
         return None;
     }
     targets.sort_by_key(|&k| -worth(k));
-    Some(Reason::Fork { attacker, targets: [targets[0], targets[1]], reply: after.san(reply) })
+    Some((attacker, [targets[0], targets[1]]))
 }
 
 /// Whether the opponent of the piece on `s` can win it: it is attacked and
@@ -224,6 +241,7 @@ fn judge_move(
     mv: Move,
     history: &[u64],
     lang: Lang,
+    fog: Fog,
     rng: &mut Rng,
     out: &mut Vec<Comment>,
     summary: &mut Summary,
@@ -282,7 +300,7 @@ fn judge_move(
             }
         }
         _ => {
-            let reason = explain(before, mv, &after, best_mv, history, stop)
+            let reason = explain(before, mv, &after, best_mv, history, fog, stop)
                 // Naming my reply explains little for a small slip.
                 .filter(|r| quality != "inaccuracy" || !matches!(r, Reason::Threat { .. }));
             if let Some(Reason::Hangs { sq, .. }) = reason {
@@ -414,6 +432,7 @@ mod tests {
             human: Color::White,
             level: 5,
             lang: Lang::En,
+            fog: Fog::Off,
             human_move: Some((before, m)),
             pos: after,
             history: vec![before.hash(), after.hash()],
@@ -500,6 +519,7 @@ mod demo {
                 human: Color::White,
                 level: 3,
                 lang: Lang::Ru,
+                fog: Fog::Off,
                 human_move: Some((before, m)),
                 pos: game.pos,
                 history: game.hashes().to_vec(),
