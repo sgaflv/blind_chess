@@ -291,6 +291,7 @@ impl Position {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn to_fen(&self) -> String {
         let mut fen = String::new();
         for rank in (0..8).rev() {
@@ -326,26 +327,6 @@ impl Position {
         let side = if self.side == Color::White { 'w' } else { 'b' };
         let ep = self.ep.map_or("-".to_owned(), square_name);
         format!("{fen} {side} {castling} {ep} {} {}", self.halfmove, self.fullmove)
-    }
-
-    /// Text diagram from White's side: uppercase = White, '.' = empty.
-    pub fn ascii(&self) -> String {
-        let mut s = String::new();
-        for rank in (0..8).rev() {
-            s.push_str(&format!("{} ", rank + 1));
-            for file in 0..8 {
-                let c = match self.board[square(file, rank).unwrap()] {
-                    None => '.',
-                    Some(p) if p.color == Color::White => p.kind.letter(),
-                    Some(p) => p.kind.letter().to_ascii_lowercase(),
-                };
-                s.push(c);
-                s.push(' ');
-            }
-            s.push('\n');
-        }
-        s.push_str("  a b c d e f g h\n");
-        s
     }
 
     pub fn in_check(&self, color: Color) -> bool {

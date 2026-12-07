@@ -2,15 +2,17 @@ mod board;
 mod coach;
 mod engine;
 mod game;
-mod mcp;
+mod i18n;
 mod render;
+mod speech;
 
 use board::{Color as Side, Kind, Move, Piece, Position, Square, file_of, rank_of, square, square_name};
 use coach::{Comment, Summary, Tone, TurnReply, TurnRequest};
 use engine::{MAX_LEVEL, MIN_LEVEL, Rng};
 use game::{Game, Outcome};
+use i18n::Lang;
+use speech::Speaker;
 use macroquad::prelude::*;
-use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,8 +38,8 @@ const MIN_THINK: Duration = Duration::from_secs(1);
 const DEFAULT_LEVEL: u8 = 3;
 const PROMO_CHOICES: [Kind; 4] = [Kind::Queen, Kind::Rook, Kind::Bishop, Kind::Knight];
 
-/// DejaVu Sans: covers Latin, Cyrillic and Greek, so the AI coach can talk
-/// in e.g. Russian. License: assets/DejaVuSans-LICENSE.txt.
+/// DejaVu Sans: covers Latin and Cyrillic, for the English and Russian
+/// texts. License: assets/DejaVuSans-LICENSE.txt.
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 
 thread_local! {
@@ -63,16 +65,6 @@ fn window_conf() -> Conf {
     }
 }
 
-fn level_description(level: u8) -> &'static str {
-    match level {
-        1..=2 => "beginner",
-        3..=4 => "easy",
-        5..=6 => "medium",
-        7..=8 => "hard",
-        _ => "expert",
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Action {
     NewAsWhite,
@@ -81,6 +73,9 @@ enum Action {
     Hint,
     Flip,
     ToggleCoach,
+    ToggleLang,
+    ToggleVoice,
+    Repeat,
     LevelDown,
     LevelUp,
 }
@@ -107,6 +102,11 @@ struct App {
     flipped: bool,
     level: u8,
     coach_on: bool,
+    lang: Lang,
+    voice_on: bool,
+    speaker: Speaker,
+    /// What was said since the player's last action, for Repeat.
+    spoken: Vec<String>,
     selected: Option<Square>,
     dragging: bool,
     promotion: Option<(Square, Square)>,
@@ -116,18 +116,20 @@ struct App {
     last_summary: Summary,
     announced_end: bool,
     rng: Rng,
-    bridge: Option<Arc<mcp::Bridge>>,
-    dirty: bool,
 }
 
 impl App {
-    fn new(bridge: Option<Arc<mcp::Bridge>>) -> Self {
+    fn new() -> Self {
         let mut app = App {
             game: Game::new(),
             human: Side::White,
             flipped: false,
             level: DEFAULT_LEVEL,
             coach_on: true,
+            lang: Lang::Ru,
+            voice_on: false,
+            speaker: Speaker::new(),
+            spoken: Vec::new(),
             selected: None,
             dragging: false,
             promotion: None,
@@ -137,10 +139,12 @@ impl App {
             last_summary: Summary::default(),
             announced_end: false,
             rng: Rng::from_time(),
-            bridge,
-            dirty: true,
         };
+        app.voice_on = app.speaker.available(app.lang);
         app.new_game(Side::White);
+        if !app.voice_on {
+            app.say(Tone::Info, app.lang.voice_missing());
+        }
         app
     }
 
@@ -171,15 +175,19 @@ impl App {
         let half = (PANEL_W - gap) / 2.0;
         let left = |r: f32| Rect::new(PANEL_X, y0 + r * row, half, h);
         let right = |r: f32| Rect::new(PANEL_X + half + gap, y0 + r * row, half, h);
+        let l = self.lang;
         vec![
-            (Action::NewAsWhite, left(0.0), "Play as White".to_owned()),
-            (Action::NewAsBlack, right(0.0), "Play as Black".to_owned()),
-            (Action::Undo, left(1.0), "Undo".to_owned()),
-            (Action::Hint, right(1.0), "Hint".to_owned()),
-            (Action::Flip, left(2.0), "Flip board".to_owned()),
-            (Action::ToggleCoach, right(2.0), format!("Coach: {}", if self.coach_on { "on" } else { "off" })),
-            (Action::LevelDown, Rect::new(PANEL_X, y0 + 3.0 * row, 44.0, h), "-".to_owned()),
-            (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 3.0 * row, 44.0, h), "+".to_owned()),
+            (Action::ToggleLang, Rect::new(PANEL_X + PANEL_W - 52.0, BOARD_Y + 4.0, 52.0, 34.0), l.code().to_owned()),
+            (Action::NewAsWhite, left(0.0), l.play_as(Side::White).to_owned()),
+            (Action::NewAsBlack, right(0.0), l.play_as(Side::Black).to_owned()),
+            (Action::Undo, left(1.0), l.undo().to_owned()),
+            (Action::Hint, right(1.0), l.hint().to_owned()),
+            (Action::Flip, left(2.0), l.flip().to_owned()),
+            (Action::ToggleCoach, right(2.0), l.coach_button(self.coach_on).to_owned()),
+            (Action::ToggleVoice, left(3.0), l.voice_button(self.voice_on).to_owned()),
+            (Action::Repeat, right(3.0), l.repeat().to_owned()),
+            (Action::LevelDown, Rect::new(PANEL_X, y0 + 4.0 * row, 44.0, h), "-".to_owned()),
+            (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 4.0 * row, 44.0, h), "+".to_owned()),
         ]
     }
 
@@ -193,11 +201,42 @@ impl App {
     // ---- game flow ---------------------------------------------------------
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        let text = text.into();
+        if self.voice_on {
+            self.speaker.say(self.lang, &text);
+        }
+        self.spoken.push(text.clone());
         self.comments.push(Comment::new(tone, text));
         if self.comments.len() > 100 {
             self.comments.remove(0);
         }
-        self.dirty = true;
+    }
+
+    /// Stops reading out old comments: the player has moved on.
+    fn hush(&mut self) {
+        self.speaker.stop();
+        self.spoken.clear();
+    }
+
+    fn repeat(&self) {
+        self.speaker.stop();
+        let lines = if self.spoken.is_empty() { self.comments.last().map(|c| &c.text).into_iter().collect() } else { self.spoken.iter().collect::<Vec<_>>() };
+        for text in lines {
+            self.speaker.say(self.lang, text);
+        }
+    }
+
+    fn toggle_voice(&mut self) {
+        self.hush();
+        if self.voice_on {
+            self.voice_on = false;
+            self.say(Tone::Info, self.lang.voice_off());
+        } else if self.speaker.available(self.lang) {
+            self.voice_on = true;
+            self.say(Tone::Info, self.lang.voice_on());
+        } else {
+            self.say(Tone::Info, self.lang.voice_missing());
+        }
     }
 
     fn computer_thinking(&self) -> bool {
@@ -221,6 +260,7 @@ impl App {
     }
 
     fn new_game(&mut self, human: Side) {
+        self.hush();
         self.cancel_job();
         self.reset_selection();
         self.game = Game::new();
@@ -230,19 +270,11 @@ impl App {
         self.last_summary = Summary::default();
         self.announced_end = false;
         self.comments.clear();
-        self.say(
-            Tone::Info,
-            format!(
-                "New game! You play {}, I'm at level {} ({}). Click or drag a piece to move. Stuck? Press Hint.",
-                human.name(),
-                self.level,
-                level_description(self.level)
-            ),
-        );
-        self.push_event(json!({"type": "new_game", "player_color": human.name(), "level": self.level}));
+        self.say(Tone::Info, self.lang.new_game(human, self.level));
     }
 
     fn undo(&mut self) {
+        self.hush();
         self.cancel_job();
         self.reset_selection();
         // Step back to the previous position where it is the human's turn.
@@ -252,16 +284,15 @@ impl App {
         while self.game.pos.side != self.human && self.game.undo() {}
         self.announced_end = false;
         self.hint = None;
-        self.say(Tone::Info, "Move taken back. Have another look!");
-        self.push_event(json!({"type": "undo", "state": self.snapshot()}));
+        self.say(Tone::Info, self.lang.move_taken_back());
     }
 
     fn play_human(&mut self, mv: Move) {
+        self.hush();
         let before = self.game.pos;
         self.game.play(mv);
         self.reset_selection();
         self.hint = None;
-        self.dirty = true;
         self.start_turn(Some((before, mv)));
     }
 
@@ -272,6 +303,7 @@ impl App {
         let req = TurnRequest {
             human: self.human,
             level: self.level,
+            lang: self.lang,
             human_move,
             pos: self.game.pos,
             history: self.game.hashes().to_vec(),
@@ -315,25 +347,8 @@ impl App {
                 self.say(c.tone, c.text.clone());
             }
         }
-        let s = &reply.summary;
-        if s.human_move.is_some() || s.computer_move.is_some() {
-            self.push_event(json!({
-                "type": "turn",
-                "player_move": s.human_move,
-                "player_move_quality": s.quality,
-                "engine_best_move_was": s.best_move,
-                "centipawns_lost": s.loss_cp,
-                "computer_reply": s.computer_move,
-                "player_pieces_under_attack": s.threatened,
-                "engine_suggestion_for_player": s.suggestion,
-                "evaluation_cp_for_player": s.eval_cp,
-                "builtin_coach_said": reply.comments.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
-                "state": self.snapshot(),
-            }));
-        }
         self.last_summary = reply.summary;
         self.check_game_over();
-        self.dirty = true;
     }
 
     fn check_game_over(&mut self) {
@@ -343,37 +358,34 @@ impl App {
         }
         self.announced_end = true;
         let text = match outcome {
-            Outcome::Checkmate { winner } if winner == self.human => {
-                "Checkmate! You won - congratulations! Try a higher level next time?".to_owned()
-            }
-            Outcome::Checkmate { .. } => {
-                "Checkmate. I won this time - but you can press Undo, or try a lower level. Want a rematch?".to_owned()
-            }
-            draw => format!("{}. Well played!", draw.describe()),
+            Outcome::Checkmate { winner } if winner == self.human => self.lang.you_won().to_owned(),
+            Outcome::Checkmate { .. } => self.lang.i_won().to_owned(),
+            draw => self.lang.draw(draw),
         };
         self.say(Tone::Result, text);
-        self.push_event(json!({"type": "game_over", "result": outcome.describe(), "state": self.snapshot()}));
     }
 
     fn show_hint(&mut self) {
         if !self.human_to_move() {
             return;
         }
+        self.hush();
         let hash = self.game.pos.hash();
         if let Some(h) = &mut self.hint
             && h.hash == hash
         {
             h.stage = 2;
-            let san = self.game.pos.san(h.mv);
-            self.say(Tone::Tip, format!("Hint: try {san}."));
+            let san = self.lang.san(&self.game.pos.san(h.mv));
+            self.say(Tone::Tip, self.lang.hint_move(&san));
             return;
         }
         let stop = AtomicBool::new(false);
         let scored = engine::analyze(&self.game.pos, self.game.hashes(), 4, Duration::from_millis(400), &stop);
-        if let Some(&(mv, _)) = scored.first() {
-            let kind = self.game.pos.board[mv.from].map_or("piece", |p| p.kind.name());
+        if let Some(&(mv, _)) = scored.first()
+            && let Some(p) = self.game.pos.board[mv.from]
+        {
             self.hint = Some(Hint { hash, mv, stage: 1 });
-            self.say(Tone::Tip, format!("Hint: look at your {kind} on {}. (Press Hint again to see the move.)", square_name(mv.from)));
+            self.say(Tone::Tip, self.lang.hint_piece(p.kind, &square_name(mv.from)));
         }
     }
 
@@ -399,14 +411,14 @@ impl App {
         }
     }
 
-    // ---- MCP bridge --------------------------------------------------------
+    // ---- status ------------------------------------------------------------
 
     fn status_text(&self) -> String {
         match self.game.outcome() {
-            Some(o) => o.describe(),
-            None if self.computer_thinking() => "Computer is thinking...".to_owned(),
-            None if self.game.pos.side == self.human => format!("Your move ({})", self.human.name()),
-            None => "Computer to move".to_owned(),
+            Some(o) => self.lang.outcome(o),
+            None if self.computer_thinking() => self.lang.thinking().to_owned(),
+            None if self.game.pos.side == self.human => self.lang.your_move(self.human),
+            None => self.lang.computer_to_move().to_owned(),
         }
     }
 
@@ -416,61 +428,11 @@ impl App {
             .chunks(2)
             .enumerate()
             .map(|(i, pair)| {
-                let black = pair.get(1).map_or(String::new(), |p| format!(" {}", p.san));
-                format!("{}.{}{}", i + 1, pair[0].san, black)
+                let black = pair.get(1).map_or(String::new(), |p| format!(" {}", self.lang.san(&p.san)));
+                format!("{}.{}{}", i + 1, self.lang.san(&pair[0].san), black)
             })
             .collect::<Vec<_>>()
             .join(" ")
-    }
-
-    fn snapshot(&self) -> Value {
-        let s = &self.last_summary;
-        let recent: Vec<Value> = self
-            .comments
-            .iter()
-            .rev()
-            .take(8)
-            .rev()
-            .map(|c| json!({"from": format!("{:?}", c.tone), "text": c.text}))
-            .collect();
-        json!({
-            "fen": self.game.pos.to_fen(),
-            "board": self.game.pos.ascii(),
-            "player_color": self.human.name(),
-            "side_to_move": self.game.pos.side.name(),
-            "players_turn": self.game.pos.side == self.human && self.game.outcome().is_none(),
-            "status": self.status_text(),
-            "level": self.level,
-            "moves": self.move_text(),
-            "engine_suggestion_for_player": s.suggestion,
-            "evaluation_cp_for_player": s.eval_cp,
-            "player_pieces_under_attack": s.threatened,
-            "builtin_coach_enabled": self.coach_on,
-            "recent_comments": recent,
-        })
-    }
-
-    fn push_event(&self, event: Value) {
-        if let Some(b) = &self.bridge {
-            b.push_event(event);
-        }
-    }
-
-    fn sync_bridge(&mut self) {
-        let Some(bridge) = self.bridge.clone() else { return };
-        for msg in bridge.take_inbox() {
-            match msg {
-                mcp::Inbox::Say(text) => self.say(Tone::Agent, displayable(&text)),
-                mcp::Inbox::BuiltinCoach(on) => {
-                    self.coach_on = on;
-                    self.say(Tone::Info, format!("Built-in coach turned {} by the AI coach.", if on { "on" } else { "off" }));
-                }
-            }
-        }
-        if self.dirty {
-            self.dirty = false;
-            bridge.set_snapshot(self.snapshot());
-        }
     }
 
     // ---- input -------------------------------------------------------------
@@ -490,10 +452,20 @@ impl App {
                         Action::Hint => self.show_hint(),
                         Action::Flip => self.flipped = !self.flipped,
                         Action::ToggleCoach => self.coach_on = !self.coach_on,
+                        Action::ToggleLang => {
+                            self.hush();
+                            self.lang = self.lang.toggled();
+                            self.say(Tone::Info, self.lang.switched());
+                            if self.voice_on && !self.speaker.available(self.lang) {
+                                self.voice_on = false;
+                                self.say(Tone::Info, self.lang.voice_missing());
+                            }
+                        }
+                        Action::ToggleVoice => self.toggle_voice(),
+                        Action::Repeat => self.repeat(),
                         Action::LevelDown => self.level = (self.level - 1).max(MIN_LEVEL),
                         Action::LevelUp => self.level = (self.level + 1).min(MAX_LEVEL),
                     }
-                    self.dirty = true;
                     return;
                 }
             }
@@ -633,7 +605,7 @@ impl App {
         draw_label("Blind Chess", PANEL_X, BOARD_Y + 30.0, 36.0, TEXT);
         draw_label(&self.status_text(), PANEL_X, BOARD_Y + 62.0, 22.0, TEXT);
         if self.game.outcome().is_none() && self.game.pos.in_check(self.game.pos.side) {
-            draw_label("Check!", PANEL_X, BOARD_Y + 86.0, 22.0, Color::new(1.0, 0.45, 0.4, 1.0));
+            draw_label(self.lang.check(), PANEL_X, BOARD_Y + 86.0, 22.0, Color::new(1.0, 0.45, 0.4, 1.0));
         }
 
         let (mx, my) = mouse_position();
@@ -643,27 +615,23 @@ impl App {
             let fill = if hover { Color::new(0.33, 0.36, 0.42, 1.0) } else { Color::new(0.25, 0.27, 0.31, 1.0) };
             draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
             draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.0, Color::new(0.45, 0.47, 0.52, 1.0));
-            let size = if label.len() == 1 { 28 } else { 17 };
+            let size = if label.chars().count() == 1 { 28 } else { 17 };
             let dims = measure_text(label, font().as_ref(), size, 1.0);
             draw_label(label, rect.x + (rect.w - dims.width) / 2.0, rect.y + rect.h / 2.0 + dims.height / 2.0, size as f32, TEXT);
         }
         let level_row = buttons.last().unwrap().1;
-        let level = format!("Level {} of 10 ({})", self.level, level_description(self.level));
+        let level = self.lang.level_line(self.level);
         let dims = measure_text(&level, font().as_ref(), 20, 1.0);
         draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + 25.0, 20.0, TEXT);
 
         // Coach messages, newest at the bottom.
-        let (box_top, box_bottom) = (level_row.y + level_row.h + 12.0, BOARD_BOTTOM - 112.0);
+        let (box_top, box_bottom) = (level_row.y + level_row.h + 12.0, BOARD_BOTTOM - 92.0);
         draw_rectangle(PANEL_X, box_top, PANEL_W, box_bottom - box_top, Color::new(0.11, 0.12, 0.13, 1.0));
-        draw_label("Coach", PANEL_X + 10.0, box_top + 22.0, 20.0, DIM_TEXT);
-        if self.bridge.as_ref().is_some_and(|b| b.agent_connected()) {
-            draw_label("AI coach connected", PANEL_X + 80.0, box_top + 22.0, 18.0, tone_color(Tone::Agent));
-        }
+        draw_label(self.lang.coach_title(), PANEL_X + 10.0, box_top + 22.0, 20.0, DIM_TEXT);
         let line_h = 20.0;
         let mut lines: Vec<(String, Color, bool)> = Vec::new();
         for c in self.comments.iter().rev().take(30).rev() {
-            let text = if c.tone == Tone::Agent { format!("Coach: {}", c.text) } else { c.text.clone() };
-            for (i, line) in wrap(&text, PANEL_W - 20.0, 18).into_iter().enumerate() {
+            for (i, line) in wrap(&c.text, PANEL_W - 20.0, 18).into_iter().enumerate() {
                 lines.push((line, tone_color(c.tone), i == 0));
             }
         }
@@ -678,9 +646,9 @@ impl App {
         }
 
         // Move list, scrolled so the latest moves are visible.
-        draw_label("Moves", PANEL_X, box_bottom + 24.0, 20.0, DIM_TEXT);
+        draw_label(self.lang.moves_title(), PANEL_X, box_bottom + 24.0, 20.0, DIM_TEXT);
         let move_lines = wrap(&self.move_text(), PANEL_W, 18);
-        for (i, line) in move_lines.iter().skip(move_lines.len().saturating_sub(4)).enumerate() {
+        for (i, line) in move_lines.iter().skip(move_lines.len().saturating_sub(3)).enumerate() {
             draw_label(line, PANEL_X, box_bottom + 46.0 + i as f32 * 20.0, 18.0, TEXT);
         }
     }
@@ -694,7 +662,7 @@ impl App {
             draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, BLACK);
             render::draw_piece(Piece::new(self.human, kind), r.x, r.y, SQ);
         }
-        let msg = "Choose promotion piece";
+        let msg = self.lang.choose_promotion();
         let dims = measure_text(msg, font().as_ref(), 24, 1.0);
         draw_label(msg, BOARD_X + 4.0 * SQ - dims.width / 2.0, BOARD_Y + 3.5 * SQ - 16.0, 24.0, WHITE);
     }
@@ -707,7 +675,6 @@ fn tone_color(tone: Tone) -> Color {
         Tone::Warning => Color::new(1.0, 0.65, 0.35, 1.0),
         Tone::Tip => Color::new(0.95, 0.85, 0.45, 1.0),
         Tone::Computer => Color::new(0.68, 0.73, 0.85, 1.0),
-        Tone::Agent => Color::new(0.45, 0.85, 0.95, 1.0),
         Tone::Result => WHITE,
     }
 }
@@ -738,66 +705,19 @@ fn wrap(text: &str, width: f32, size: u16) -> Vec<String> {
     lines
 }
 
-/// Keeps the scripts the embedded font can draw (Latin, Greek, Cyrillic and
-/// common punctuation); drops the rest, such as emoji.
-fn displayable(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c as u32 {
-            _ if c.is_whitespace() => Some(' '),
-            0x21..=0x7E | 0xA0..=0x24F | 0x370..=0x3FF | 0x400..=0x52F | 0x2010..=0x2027 | 0x2030..=0x203A => Some(c),
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::displayable;
-
-    #[test]
-    fn keeps_russian_and_drops_emoji() {
-        assert_eq!(displayable("Отличный ход! \u{1F600} «Конь» — молодец…"), "Отличный ход!  «Конь» — молодец…");
-    }
-}
-
-fn start_mcp() -> Option<Arc<mcp::Bridge>> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--no-mcp") {
-        return None;
-    }
-    let port = args
-        .iter()
-        .position(|a| a == "--port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(mcp::DEFAULT_PORT);
-    let bridge = Arc::new(mcp::Bridge::default());
-    match mcp::serve(bridge.clone(), port) {
-        Ok(()) => {
-            eprintln!("AI coach MCP server: http://127.0.0.1:{port}/mcp");
-            Some(bridge)
-        }
-        Err(e) => {
-            eprintln!("Could not start MCP server on port {port}: {e}");
-            None
-        }
-    }
-}
-
 #[macroquad::main(window_conf)]
 async fn main() {
     match load_ttf_font_from_bytes(FONT_BYTES) {
         Ok(f) => FONT.with(|slot| *slot.borrow_mut() = Some(f)),
         Err(e) => eprintln!("Could not load the embedded font, using the default one: {e}"),
     }
-    let mut app = App::new(start_mcp());
+    let mut app = App::new();
     loop {
         app.poll_turn();
         app.handle_input();
         if app.job.is_none() && app.game.pos.side != app.human && app.game.outcome().is_none() {
             app.start_turn(None);
         }
-        app.sync_bridge();
         app.draw();
         next_frame().await;
     }

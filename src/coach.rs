@@ -5,6 +5,7 @@
 
 use crate::board::{Color, Kind, Move, Position, Square, square_name};
 use crate::engine::{self, Rng, mate_in, value};
+use crate::i18n::Lang;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -23,8 +24,6 @@ pub enum Tone {
     Tip,
     /// The computer announcing its own move.
     Computer,
-    /// Messages from an external agent (via MCP).
-    Agent,
     /// Game results.
     Result,
 }
@@ -44,6 +43,7 @@ impl Comment {
 pub struct TurnRequest {
     pub human: Color,
     pub level: u8,
+    pub lang: Lang,
     /// The player's move and the position before it, if the player just moved.
     pub human_move: Option<(Position, Move)>,
     /// The current position.
@@ -57,19 +57,12 @@ pub struct TurnRequest {
     pub seed: u64,
 }
 
-/// Machine-readable facts about the turn, for the MCP agent.
+/// Facts about the turn that the next turn needs.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
-    pub human_move: Option<String>,
+    /// How good the player's move was ("excellent" ... "blunder").
+    #[cfg_attr(not(test), allow(dead_code))]
     pub quality: Option<&'static str>,
-    pub best_move: Option<String>,
-    pub loss_cp: Option<i32>,
-    pub computer_move: Option<String>,
-    /// The engine's suggestion for the player's next move.
-    pub suggestion: Option<String>,
-    /// Evaluation from the player's point of view, in centipawns.
-    pub eval_cp: Option<i32>,
-    pub threatened: Vec<String>,
     /// Squares of the player's pieces the coach has warned about.
     pub warned: Vec<Square>,
 }
@@ -87,20 +80,19 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
 
     if let Some((before, mv)) = req.human_move {
         let history_before = &req.history[..req.history.len().saturating_sub(1)];
-        judge_move(&before, mv, history_before, &mut rng, &mut comments, &mut summary, stop);
+        judge_move(&before, mv, history_before, req.lang, &mut rng, &mut comments, &mut summary, stop);
     }
 
     let mut reply = None;
     if !req.game_over {
         reply = engine::choose_move(&req.pos, &req.history, req.level, &mut rng, stop);
         if let Some(m) = reply {
-            summary.computer_move = Some(req.pos.san(m));
-            comments.push(Comment::new(Tone::Computer, announce(&req.pos, m)));
+            comments.push(Comment::new(Tone::Computer, announce(&req.pos, m, req.lang)));
             let now = req.pos.make_move(m);
             let mut history = req.history.clone();
             history.push(now.hash());
             if !now.legal_moves().is_empty() {
-                advise(&now, req.human, &history, &req.already_warned, &mut rng, &mut comments, &mut summary, stop);
+                advise(&now, req.human, &history, &req.already_warned, req.lang, &mut rng, &mut comments, &mut summary, stop);
             }
         }
     }
@@ -147,6 +139,7 @@ fn judge_move(
     before: &Position,
     mv: Move,
     history: &[u64],
+    lang: Lang,
     rng: &mut Rng,
     out: &mut Vec<Comment>,
     summary: &mut Summary,
@@ -157,7 +150,7 @@ fn judge_move(
     let played = scored.iter().find(|(m, _)| *m == mv).map_or(best, |x| x.1);
     let second = scored.get(1).map_or(best, |x| x.1);
     let loss = (best - played).max(0);
-    let best_san = before.san(best_mv);
+    let best_san = lang.san(&before.san(best_mv));
     let after = before.make_move(mv);
 
     let quality = if mv == best_mv || loss <= 15 {
@@ -174,45 +167,39 @@ fn judge_move(
     } else {
         "blunder"
     };
-    summary.human_move = Some(before.san(mv));
     summary.quality = Some(quality);
-    summary.best_move = Some(best_san.clone());
-    summary.loss_cp = Some(loss);
 
     let missed_mate = mate_in(best).is_some_and(|n| n > 0) && mate_in(played).is_none_or(|n| n <= 0);
     if missed_mate {
-        out.push(Comment::new(
-            Tone::Warning,
-            format!("You had a checkmate there with {best_san}! Look for checks first."),
-        ));
+        out.push(Comment::new(Tone::Warning, lang.missed_mate(&best_san)));
         return;
     }
 
     let text = match quality {
-        "excellent" => pick(rng, &["Excellent move! That was the best move here.", "Wow, great find!", "Brilliant! That's exactly what I was afraid of."]).to_owned(),
+        "excellent" => pick(rng, lang.excellent()).to_owned(),
         "good" => {
             if is_castle(before, mv) {
-                "Castling - a great way to keep your king safe!".to_owned()
+                lang.castled().to_owned()
             } else if let Some(k) = captured_piece(before, mv).filter(|&k| k != Kind::Pawn) {
-                format!("Nice, you won my {}!", k.name())
+                lang.won_piece(k)
             } else if mv.promo.is_some() {
-                "A new queen! Well done.".to_owned()
+                lang.promoted().to_owned()
             } else if rng.next_f64() < 0.5 {
-                pick(rng, &["Good move.", "Nice, solid move.", "Good thinking!", "That's a sensible move."]).to_owned()
+                pick(rng, lang.good()).to_owned()
             } else {
                 return;
             }
         }
         "ok" => {
             if rng.next_f64() < 0.5 {
-                format!("Not bad. {best_san} was a little stronger, though.")
+                lang.ok_move(&best_san)
             } else {
                 return;
             }
         }
         "inaccuracy" => {
             if rng.next_f64() < 0.7 {
-                format!("Hmm, {best_san} would have been a bit better.")
+                lang.inaccuracy(&best_san)
             } else {
                 return;
             }
@@ -222,16 +209,16 @@ fn judge_move(
             let why = match in_danger {
                 Some((s, k)) => {
                     summary.warned.push(s);
-                    format!("Your {} on {} can be captured. {best_san} was better.", k.name(), square_name(s))
+                    lang.can_be_captured(k, &square_name(s), &best_san)
                 }
-                None => format!("{best_san} was much better."),
+                None => lang.much_better(&best_san),
             };
             let opener = if quality == "mistake" {
-                pick(rng, &["Careful, that's a mistake.", "Hmm, that's not the best."])
+                pick(rng, lang.mistake())
             } else {
-                pick(rng, &["Oops! That was a blunder.", "Uh-oh, that move loses material."])
+                pick(rng, lang.blunder())
             };
-            format!("{opener} {why} You can press Undo to try again.")
+            format!("{opener} {why} {}", lang.try_undo())
         }
     };
     let tone = match quality {
@@ -242,18 +229,18 @@ fn judge_move(
     out.push(Comment::new(tone, text));
 }
 
-fn announce(pos: &Position, m: Move) -> String {
-    let san = pos.san(m);
+fn announce(pos: &Position, m: Move, lang: Lang) -> String {
+    let san = lang.san(&pos.san(m));
     if is_castle(pos, m) {
-        return format!("I castle ({san}).");
+        return lang.i_castle(&san);
     }
     if let Some(k) = captured_piece(pos, m) {
-        return format!("I take your {} on {} ({san}).", k.name(), square_name(m.to));
+        return lang.i_take(k, &square_name(m.to), &san);
     }
     if san.ends_with('+') {
-        return format!("{san} - check!");
+        return lang.i_check(&san);
     }
-    format!("I play {san}.")
+    lang.i_play(&san)
 }
 
 fn advise(
@@ -261,6 +248,7 @@ fn advise(
     human: Color,
     history: &[u64],
     already_warned: &[Square],
+    lang: Lang,
     rng: &mut Rng,
     out: &mut Vec<Comment>,
     summary: &mut Summary,
@@ -269,47 +257,43 @@ fn advise(
     let scored = engine::analyze(pos, history, COACH_DEPTH, COACH_TIME, stop);
     let Some(&(best_mv, best)) = scored.first() else { return };
     let second = scored.get(1).map_or(best, |x| x.1);
-    summary.suggestion = Some(pos.san(best_mv));
-    summary.eval_cp = Some(best);
     let threatened = threatened_pieces(pos, human);
-    summary.threatened = threatened.iter().map(|&(s, k)| format!("{} on {}", k.name(), square_name(s))).collect();
 
     let mut said = false;
     if pos.in_check(human) {
-        out.push(Comment::new(Tone::Warning, "You're in check! You must protect your king."));
+        out.push(Comment::new(Tone::Warning, lang.in_check()));
         said = true;
     } else if let Some(&(s, k)) = threatened.first() {
         // Don't nag about the same piece turn after turn.
         let nagged = already_warned.contains(&s) || summary.warned.contains(&s);
         summary.warned.push(s);
         if !nagged {
-            out.push(Comment::new(Tone::Warning, format!("Careful with your {} on {} - it's under attack!", k.name(), square_name(s))));
+            out.push(Comment::new(Tone::Warning, lang.under_attack(k, &square_name(s))));
             said = true;
         }
     }
 
     if let Some(n) = mate_in(best).filter(|&n| n > 0) {
-        let moves = if n == 1 { "one move".to_owned() } else { format!("{n} moves") };
-        out.push(Comment::new(Tone::Tip, format!("You can checkmate me in {moves}! Can you find it?")));
+        out.push(Comment::new(Tone::Tip, lang.mate_in(n)));
         return;
     }
     if scored.len() > 1 && best - second >= 150 && best > -200 {
         let text = if captured_piece(pos, best_mv).is_some() {
-            "I think I made a mistake... Look carefully: can you win something?"
+            lang.can_win_something()
         } else {
-            "There's a really strong move here. Try to find it!"
+            lang.strong_move_exists()
         };
         out.push(Comment::new(Tone::Tip, text));
         return;
     }
     if !said && rng.next_f64() < 0.35
-        && let Some(tip) = opening_tip(pos, human)
+        && let Some(tip) = opening_tip(pos, human, lang)
     {
         out.push(Comment::new(Tone::Tip, tip));
     }
 }
 
-fn opening_tip(pos: &Position, human: Color) -> Option<&'static str> {
+fn opening_tip(pos: &Position, human: Color, lang: Lang) -> Option<&'static str> {
     if pos.fullmove > 12 {
         return None;
     }
@@ -322,11 +306,11 @@ fn opening_tip(pos: &Position, human: Color) -> Option<&'static str> {
     let can_castle = pos.castling & if human == Color::White { 0b0011 } else { 0b1100 } != 0;
 
     if pos.fullmove >= 7 && at_home(4, Kind::King) && can_castle {
-        Some("Tip: try castling soon to keep your king safe.")
+        Some(lang.tip_castle())
     } else if pos.fullmove >= 4 && undeveloped >= 3 {
-        Some("Tip: bring out your knights and bishops - they want to join the game!")
+        Some(lang.tip_develop())
     } else if pos.fullmove <= 3 {
-        Some("Tip: try to control the center of the board with your pawns and pieces.")
+        Some(lang.tip_center())
     } else {
         None
     }
@@ -350,6 +334,7 @@ mod tests {
         let req = TurnRequest {
             human: Color::White,
             level: 5,
+            lang: Lang::En,
             human_move: Some((before, m)),
             pos: after,
             history: vec![before.hash(), after.hash()],
@@ -435,6 +420,7 @@ mod demo {
             let req = TurnRequest {
                 human: Color::White,
                 level: 3,
+                lang: Lang::Ru,
                 human_move: Some((before, m)),
                 pos: game.pos,
                 history: game.hashes().to_vec(),

@@ -11,18 +11,6 @@ pub enum Outcome {
     InsufficientMaterial,
 }
 
-impl Outcome {
-    pub fn describe(self) -> String {
-        match self {
-            Outcome::Checkmate { winner } => format!("Checkmate - {} wins", winner.name()),
-            Outcome::Stalemate => "Draw by stalemate".into(),
-            Outcome::FiftyMoves => "Draw by 50-move rule".into(),
-            Outcome::Repetition => "Draw by repetition".into(),
-            Outcome::InsufficientMaterial => "Draw - insufficient material".into(),
-        }
-    }
-}
-
 pub struct Played {
     pub mv: Move,
     pub san: String,
