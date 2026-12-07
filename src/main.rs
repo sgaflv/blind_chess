@@ -1,18 +1,18 @@
-mod board;
-mod coach;
-mod engine;
-mod fog;
-mod game;
-mod i18n;
-mod render;
-mod speech;
+pub(crate) mod board;
+pub(crate) mod coach;
+pub(crate) mod engine;
+pub(crate) mod fog;
+pub(crate) mod game;
+pub(crate) mod i18n;
+pub(crate) mod render;
+pub(crate) mod speech;
 
 use board::{Color as Side, Kind, Move, Piece, Position, Square, file_of, rank_of, square, square_name};
 use coach::{Comment, Summary, Tone, TurnReply, TurnRequest};
 use engine::{MAX_LEVEL, MIN_LEVEL, Rng};
 use game::{Game, Outcome};
 use fog::Fog;
-use i18n::Lang;
+use i18n::{Gender, Lang};
 use speech::Speaker;
 use macroquad::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -106,7 +106,7 @@ fn window_conf() -> Conf {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     NewAsWhite,
     NewAsBlack,
@@ -120,6 +120,14 @@ enum Action {
     Repeat,
     LevelDown,
     LevelUp,
+}
+
+/// Something the keyboard or TV remote can point at and press.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Square(Square),
+    Button(Action),
+    Promotion(Kind),
 }
 
 /// The computer's turn, computed on a background thread.
@@ -147,9 +155,14 @@ struct App {
     lang: Lang,
     fog: Fog,
     voice_on: bool,
+    /// The voice (and so the computer's grammatical gender in Russian).
+    gender: Gender,
     speaker: Speaker,
     /// What was said since the player's last action, for Repeat.
     spoken: Vec<String>,
+    /// What the keyboard or TV remote points at; None while using a mouse.
+    focus: Option<Target>,
+    last_mouse: (f32, f32),
     selected: Option<Square>,
     dragging: bool,
     promotion: Option<(Square, Square)>,
@@ -172,8 +185,11 @@ impl App {
             lang: Lang::Ru,
             fog: Fog::Off,
             voice_on: false,
+            gender: Gender::Female,
             speaker: Speaker::new(),
             spoken: Vec::new(),
+            focus: None,
+            last_mouse: (0.0, 0.0),
             selected: None,
             dragging: false,
             promotion: None,
@@ -185,6 +201,10 @@ impl App {
             rng: Rng::from_time(),
         };
         app.voice_on = app.speaker.available(app.lang);
+        // A TV has no mouse: start with the remote's focus on the board.
+        if cfg!(target_os = "android") {
+            app.focus = Some(app.default_focus());
+        }
         app.new_game(Side::White);
         if !app.voice_on {
             app.say(Tone::Info, app.lang.voice_missing());
@@ -229,7 +249,7 @@ impl App {
             (Action::CycleFog, Rect::new(PANEL_X, y0 + 2.0 * row, PANEL_W, h), l.fog_button(self.fog).to_owned()),
             (Action::Flip, left(3.0), l.flip().to_owned()),
             (Action::ToggleCoach, right(3.0), l.coach_button(self.coach_on).to_owned()),
-            (Action::ToggleVoice, left(4.0), l.voice_button(self.voice_on).to_owned()),
+            (Action::ToggleVoice, left(4.0), l.voice_button(Some(self.gender).filter(|_| self.voice_on)).to_owned()),
             (Action::Repeat, right(4.0), l.repeat().to_owned()),
             (Action::LevelDown, Rect::new(PANEL_X, y0 + 5.0 * row, 44.0, h), "-".to_owned()),
             (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 5.0 * row, 44.0, h), "+".to_owned()),
@@ -248,7 +268,7 @@ impl App {
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = text.into();
         if self.voice_on {
-            self.speaker.say(self.lang, &text);
+            self.speaker.say(self.lang, self.gender, &text);
         }
         self.spoken.push(text.clone());
         self.comments.push(Comment::new(tone, text));
@@ -267,18 +287,23 @@ impl App {
         self.speaker.stop();
         let lines = if self.spoken.is_empty() { self.comments.last().map(|c| &c.text).into_iter().collect() } else { self.spoken.iter().collect::<Vec<_>>() };
         for text in lines {
-            self.speaker.say(self.lang, text);
+            self.speaker.say(self.lang, self.gender, text);
         }
     }
 
+    /// Cycles the voice: female, male, off.
     fn toggle_voice(&mut self) {
         self.hush();
-        if self.voice_on {
+        if self.voice_on && self.gender == Gender::Female {
+            self.gender = Gender::Male;
+            self.say(Tone::Info, self.lang.voice_is(self.gender));
+        } else if self.voice_on {
             self.voice_on = false;
             self.say(Tone::Info, self.lang.voice_off());
         } else if self.speaker.available(self.lang) {
             self.voice_on = true;
-            self.say(Tone::Info, self.lang.voice_on());
+            self.gender = Gender::Female;
+            self.say(Tone::Info, self.lang.voice_is(self.gender));
         } else {
             self.say(Tone::Info, self.lang.voice_missing());
         }
@@ -350,6 +375,7 @@ impl App {
             level: self.level,
             lang: self.lang,
             fog: self.fog,
+            gender: self.gender,
             human_move,
             pos: self.game.pos,
             history: self.game.hashes().to_vec(),
@@ -530,84 +556,191 @@ impl App {
         let (mx, my) = mouse();
         let pressed = is_mouse_button_pressed(MouseButton::Left);
         let released = is_mouse_button_released(MouseButton::Left);
+        // Raw screen position: on a TV it stays at (0, 0), as there is no mouse.
+        let raw = mouse_position();
+        if pressed || raw != self.last_mouse {
+            // The mouse is in use: hide the keyboard focus.
+            self.last_mouse = raw;
+            self.focus = None;
+        }
+
+        if !self.human_to_move() && self.promotion.is_none() {
+            self.selected = None;
+            self.dragging = false;
+        }
+        if self.promotion.is_some() && self.focus.is_some_and(|f| !matches!(f, Target::Promotion(_))) {
+            self.focus = Some(Target::Promotion(Kind::Queen));
+        }
+
+        // Keyboard and TV remote: the D-pad arrives as arrow keys, OK as Enter.
+        for (key, dir) in [(KeyCode::Up, vec2(0.0, -1.0)), (KeyCode::Down, vec2(0.0, 1.0)), (KeyCode::Left, vec2(-1.0, 0.0)), (KeyCode::Right, vec2(1.0, 0.0))] {
+            if is_key_pressed(key) {
+                self.move_focus(dir);
+            }
+        }
+        if [KeyCode::Enter, KeyCode::KpEnter, KeyCode::Space].into_iter().any(is_key_pressed) {
+            match self.focus.and_then(|t| self.target_rect(t)) {
+                Some(r) => {
+                    let c = r.center();
+                    self.press(c.x, c.y);
+                    self.release(c.x, c.y);
+                }
+                None => self.focus = Some(self.default_focus()),
+            }
+        }
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Back) {
+            self.back();
+        }
 
         if pressed {
-            for (action, rect, _) in self.buttons() {
-                if rect.contains(vec2(mx, my)) {
-                    match action {
-                        Action::NewAsWhite => self.new_game(Side::White),
-                        Action::NewAsBlack => self.new_game(Side::Black),
-                        Action::Undo => self.undo(),
-                        Action::Hint => self.show_hint(),
-                        Action::Flip => self.flipped = !self.flipped,
-                        Action::ToggleCoach => self.coach_on = !self.coach_on,
-                        Action::ToggleLang => {
-                            self.hush();
-                            self.lang = self.lang.toggled();
-                            self.say(Tone::Info, self.lang.switched());
-                            if self.voice_on && !self.speaker.available(self.lang) {
-                                self.voice_on = false;
-                                self.say(Tone::Info, self.lang.voice_missing());
-                            }
-                        }
-                        Action::CycleFog => {
-                            self.hush();
-                            self.fog = self.fog.next();
-                            self.say(Tone::Info, self.lang.fog_explained(self.fog));
-                        }
-                        Action::ToggleVoice => self.toggle_voice(),
-                        Action::Repeat => self.repeat(),
-                        Action::LevelDown => self.level = (self.level - 1).max(MIN_LEVEL),
-                        Action::LevelUp => self.level = (self.level + 1).min(MAX_LEVEL),
-                    }
-                    return;
-                }
+            self.press(mx, my);
+        }
+        if released {
+            self.release(mx, my);
+        }
+    }
+
+    /// A click (or OK on the remote) at a point of the layout.
+    fn press(&mut self, mx: f32, my: f32) {
+        for (action, rect, _) in self.buttons() {
+            if rect.contains(vec2(mx, my)) {
+                self.press_button(action);
+                return;
             }
         }
 
         if let Some((from, to)) = self.promotion {
-            if pressed {
-                let choice = self.promo_rects().into_iter().find(|(_, r)| r.contains(vec2(mx, my)));
-                self.promotion = None;
-                if let Some((kind, _)) = choice {
-                    self.play_human(Move { from, to, promo: Some(kind) });
-                }
+            let choice = self.promo_rects().into_iter().find(|(_, r)| r.contains(vec2(mx, my)));
+            self.promotion = None;
+            if let Some((kind, _)) = choice {
+                self.play_human(Move { from, to, promo: Some(kind) });
             }
             return;
         }
 
         if !self.human_to_move() {
-            self.selected = None;
-            self.dragging = false;
             return;
         }
-
-        let hovered = self.square_at(mx, my);
-        if pressed {
-            let Some(s) = hovered else {
-                self.selected = None;
-                return;
-            };
-            if let Some(sel) = self.selected
-                && sel != s
-                && self.try_move(sel, s)
-            {
-                return;
-            }
-            if self.game.pos.board[s].is_some_and(|p| p.color == self.human) {
-                self.selected = Some(s);
-                self.dragging = true;
-            } else {
-                self.selected = None;
-            }
+        let Some(s) = self.square_at(mx, my) else {
+            self.selected = None;
+            return;
+        };
+        if let Some(sel) = self.selected
+            && sel != s
+            && self.try_move(sel, s)
+        {
+            return;
         }
-        if released && self.dragging {
-            self.dragging = false;
-            if let (Some(sel), Some(s)) = (self.selected, hovered)
-                && sel != s
-            {
-                self.try_move(sel, s);
+        if self.game.pos.board[s].is_some_and(|p| p.color == self.human) {
+            self.selected = Some(s);
+            self.dragging = true;
+        } else {
+            self.selected = None;
+        }
+    }
+
+    /// The end of a drag.
+    fn release(&mut self, mx: f32, my: f32) {
+        if !self.dragging {
+            return;
+        }
+        self.dragging = false;
+        if let (Some(sel), Some(s)) = (self.selected, self.square_at(mx, my))
+            && sel != s
+            && self.human_to_move()
+        {
+            self.try_move(sel, s);
+        }
+    }
+
+    fn press_button(&mut self, action: Action) {
+            match action {
+                Action::NewAsWhite => self.new_game(Side::White),
+                Action::NewAsBlack => self.new_game(Side::Black),
+                Action::Undo => self.undo(),
+                Action::Hint => self.show_hint(),
+                Action::Flip => self.flipped = !self.flipped,
+                Action::ToggleCoach => self.coach_on = !self.coach_on,
+                Action::ToggleLang => {
+                    self.hush();
+                    self.lang = self.lang.toggled();
+                    self.say(Tone::Info, self.lang.switched());
+                    if self.voice_on && !self.speaker.available(self.lang) {
+                        self.voice_on = false;
+                        self.say(Tone::Info, self.lang.voice_missing());
+                    }
+                }
+                Action::CycleFog => {
+                    self.hush();
+                    self.fog = self.fog.next();
+                    self.say(Tone::Info, self.lang.fog_explained(self.fog));
+                }
+                Action::ToggleVoice => self.toggle_voice(),
+                Action::Repeat => self.repeat(),
+                Action::LevelDown => self.level = (self.level - 1).max(MIN_LEVEL),
+                Action::LevelUp => self.level = (self.level + 1).min(MAX_LEVEL),
             }
+    }
+
+    /// Escape, or Back on the remote: cancel what is in progress; on a TV,
+    /// leave the game when there is nothing to cancel.
+    fn back(&mut self) {
+        if self.promotion.take().is_some() {
+            self.focus = self.focus.map(|_| self.default_focus());
+        } else if self.selected.take().is_some() {
+            self.dragging = false;
+        } else if cfg!(target_os = "android") {
+            self.quit();
+        }
+    }
+
+    // ---- keyboard / remote focus -------------------------------------------
+
+    /// Where the focus starts: the player's king.
+    fn default_focus(&self) -> Target {
+        Target::Square(self.game.pos.king_square(self.human).unwrap_or(0))
+    }
+
+    fn target_rect(&self, target: Target) -> Option<Rect> {
+        match target {
+            Target::Square(s) => {
+                let (x, y) = self.square_origin(s);
+                Some(Rect::new(x, y, SQ, SQ))
+            }
+            Target::Button(a) => self.buttons().into_iter().find(|(b, _, _)| *b == a).map(|(_, r, _)| r),
+            Target::Promotion(k) => self.promo_rects().into_iter().find(|(p, _)| *p == k).map(|(_, r)| r),
+        }
+    }
+
+    /// Everything the focus can move to right now.
+    fn focus_targets(&self) -> Vec<(Target, Rect)> {
+        if self.promotion.is_some() {
+            return self.promo_rects().into_iter().map(|(k, r)| (Target::Promotion(k), r)).collect();
+        }
+        let squares = (0..64).map(|s| (Target::Square(s), self.target_rect(Target::Square(s)).unwrap()));
+        squares.chain(self.buttons().into_iter().map(|(a, r, _)| (Target::Button(a), r))).collect()
+    }
+
+    /// Moves the focus to the nearest target in direction `dir`, preferring
+    /// targets straight ahead over ones off to the side.
+    fn move_focus(&mut self, dir: Vec2) {
+        let Some(from) = self.focus.and_then(|t| self.target_rect(t)) else {
+            self.focus = Some(self.default_focus());
+            return;
+        };
+        let c = from.center();
+        let best = self
+            .focus_targets()
+            .into_iter()
+            .filter_map(|(t, r)| {
+                let d = r.center() - c;
+                let ahead = d.dot(dir);
+                let aside = d.perp_dot(dir).abs();
+                (ahead > 1.0).then_some((t, ahead + 2.0 * aside))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((t, _)) = best {
+            self.focus = Some(t);
         }
     }
 
@@ -619,6 +752,9 @@ impl App {
         self.draw_panel();
         if self.promotion.is_some() {
             self.draw_promotion();
+        }
+        if let Some(r) = self.focus.and_then(|t| self.target_rect(t)) {
+            draw_rectangle_lines(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 6.0, Color::new(0.20, 0.80, 1.00, 1.0));
         }
     }
 
@@ -728,8 +864,11 @@ impl App {
         }
         let level_row = buttons.last().unwrap().1;
         let level = self.lang.level_line(self.level);
-        let dims = measure(&level, 20.0);
-        draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + level_row.h / 2.0 + 7.0, 20.0, TEXT);
+        // Between the - and + buttons: shrink the text if it doesn't fit.
+        let room = PANEL_W - 2.0 * (44.0 + 6.0);
+        let size = (20.0 * room / measure(&level, 20.0).width).min(20.0);
+        let dims = measure(&level, size);
+        draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + level_row.h / 2.0 + size / 3.0, size, TEXT);
 
         // Coach messages, newest at the bottom.
         let (box_top, box_bottom) = (level_row.y + level_row.h + 12.0, BOARD_BOTTOM - 92.0);
@@ -813,7 +952,7 @@ fn wrap(text: &str, width: f32, size: u16) -> Vec<String> {
 }
 
 #[macroquad::main(window_conf)]
-async fn main() {
+pub async fn main() {
     match load_ttf_font_from_bytes(FONT_BYTES) {
         Ok(f) => FONT.with(|slot| *slot.borrow_mut() = Some(f)),
         Err(e) => eprintln!("Could not load the embedded font, using the default one: {e}"),

@@ -1,0 +1,21 @@
+# Builds the game as `libblind_chess.so` for the Android APK.
+# Use ./build.sh rather than building this directly.
+
+[package]
+name = "blind_chess_android"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "blind_chess"
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+macroquad = "0.4"
+
+[profile.release]
+lto = "thin"
+strip = true

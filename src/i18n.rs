@@ -8,6 +8,14 @@ use crate::coach::{Hang, Reason};
 use crate::fog::Fog;
 use crate::game::Outcome;
 
+/// Who the computer speaks as: Russian past tense depends on it
+/// ("я ошибся" / "я ошиблась"). Follows the chosen voice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gender {
+    Female,
+    Male,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     En,
@@ -108,10 +116,11 @@ impl Lang {
         }
     }
 
-    pub fn excellent(self) -> &'static [&'static str] {
-        match self {
-            Lang::En => &["Excellent move! That was the best move here.", "Wow, great find!", "Brilliant! That's exactly what I was afraid of."],
-            Lang::Ru => &["Превосходно! Это лучший ход в этой позиции.", "Ух ты, отличная находка!", "Блестяще! Именно этого я и боялся."],
+    pub fn excellent(self, me: Gender) -> &'static [&'static str] {
+        match (self, me) {
+            (Lang::En, _) => &["Excellent move! That was the best move here.", "Wow, great find!", "Brilliant! That's exactly what I was afraid of."],
+            (Lang::Ru, Gender::Male) => &["Превосходно! Это лучший ход в этой позиции.", "Ух ты, отличная находка!", "Блестяще! Именно этого я и боялся."],
+            (Lang::Ru, Gender::Female) => &["Превосходно! Это лучший ход в этой позиции.", "Ух ты, отличная находка!", "Блестяще! Именно этого я и боялась."],
         }
     }
 
@@ -334,11 +343,12 @@ impl Lang {
         }
     }
 
-    pub fn can_win_something(self) -> &'static str {
-        self.t(
-            "I think I made a mistake... Look carefully: can you win something?",
-            "Кажется, я ошибся... Посмотри внимательно: можно что-нибудь выиграть?",
-        )
+    pub fn can_win_something(self, me: Gender) -> &'static str {
+        match (self, me) {
+            (Lang::En, _) => "I think I made a mistake... Look carefully: can you win something?",
+            (Lang::Ru, Gender::Male) => "Кажется, я ошибся... Посмотри внимательно: можно что-нибудь выиграть?",
+            (Lang::Ru, Gender::Female) => "Кажется, я ошиблась... Посмотри внимательно: можно что-нибудь выиграть?",
+        }
     }
 
     pub fn strong_move_exists(self) -> &'static str {
@@ -455,12 +465,12 @@ impl Lang {
         }
     }
 
-    pub fn voice_button(self, on: bool) -> &'static str {
-        match (self, on) {
-            (Lang::En, true) => "Voice: on",
-            (Lang::En, false) => "Voice: off",
-            (Lang::Ru, true) => "Голос: вкл",
-            (Lang::Ru, false) => "Голос: выкл",
+    /// `None` when the voice is off.
+    pub fn voice_button(self, voice: Option<Gender>) -> &'static str {
+        match voice {
+            Some(Gender::Female) => self.t("Voice: female", "Голос: женский"),
+            Some(Gender::Male) => self.t("Voice: male", "Голос: мужской"),
+            None => self.t("Voice: off", "Голос: выкл"),
         }
     }
 
@@ -468,8 +478,11 @@ impl Lang {
         self.t("Repeat", "Повторить")
     }
 
-    pub fn voice_on(self) -> &'static str {
-        self.t("Voice on. Press Repeat to hear the coach again.", "Голос включён. Нажми «Повторить», чтобы послушать ещё раз.")
+    pub fn voice_is(self, voice: Gender) -> &'static str {
+        match voice {
+            Gender::Female => self.t("Now I speak with a female voice.", "Теперь я говорю женским голосом."),
+            Gender::Male => self.t("Now I speak with a male voice.", "Теперь я говорю мужским голосом."),
+        }
     }
 
     pub fn voice_off(self) -> &'static str {
@@ -485,14 +498,18 @@ impl Lang {
 
     pub fn new_game(self, human: Color, level: u8) -> String {
         let desc = self.level_description(level);
+        // On a TV the game is played with the remote, not a mouse.
+        let tv = cfg!(target_os = "android");
         match self {
             Lang::En => format!(
-                "New game! You play {}, I'm at level {level} ({desc}). Click or drag a piece to move. Stuck? Press Hint.",
-                human.name()
+                "New game! You play {}, I'm at level {level} ({desc}). {} Stuck? Press Hint.",
+                human.name(),
+                if tv { "Pick a piece with the arrow buttons and press OK." } else { "Click or drag a piece to move." }
             ),
             Lang::Ru => format!(
-                "Новая партия! Ты играешь {}, я на уровне {level} ({desc}). Нажми на фигуру или перетащи её. Не знаешь, как сходить? Нажми «Подсказка».",
-                if human == Color::White { "белыми" } else { "чёрными" }
+                "Новая партия! Ты играешь {}, я на уровне {level} ({desc}). {} Не знаешь, как сходить? Нажми «Подсказка».",
+                if human == Color::White { "белыми" } else { "чёрными" },
+                if tv { "Выбери фигуру стрелками на пульте и нажми OK." } else { "Нажми на фигуру или перетащи её." }
             ),
         }
     }

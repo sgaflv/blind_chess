@@ -48,6 +48,29 @@ The game is built on [macroquad](https://macroquad.rs/), so it runs on Linux,
 macOS and Windows. It is developed and tested on Linux. On Linux no development packages are needed: the window library loads
 OpenGL and X11 at runtime.
 
+### Android TV
+
+The game also builds as an APK for Android TV (and Android phones). On a TV
+it is played with the remote: the arrows move a blue frame over the board
+and the buttons, **OK** selects, and **Back** cancels a selection or leaves
+the game. The coach speaks through Android's text-to-speech.
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi
+sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+android/build.sh
+adb install -r android/build/blind_chess.apk
+```
+
+`build.sh` expects the Android SDK in `$ANDROID_HOME` (default
+`~/Android/Sdk`) and a JDK. The APK is signed with a debug key
+(`android/debug.keystore`, created on the first build), which is fine for
+installing with adb but not for an app store. An APK signed with a different
+key can't replace an installed one: uninstall the old one first
+(`adb uninstall rust.blindchess`).
+
+The arrow keys, Enter and Escape work the same way on desktops.
+
 ### Voice
 
 Speech uses a text-to-speech program installed on your computer. The game
@@ -74,7 +97,7 @@ Click a piece and then a square, or drag the piece. The panel on the right has:
 | Режим | Normal → blind → blind with flashlight |
 | Перевернуть | Flip the board |
 | Тренер | Coach comments on or off |
-| Голос / Повторить | Voice on or off / read the last messages again |
+| Голос / Повторить | Female voice → male voice → off / read the last messages again |
 | − / + | Computer level, 1 to 10 |
 | RU / EN | Language |
 
@@ -91,6 +114,7 @@ Click a piece and then a square, or drag the piece. The panel on the right has:
 | `src/speech.rs` | Reading comments aloud |
 | `src/render.rs` | Vector-drawn pieces |
 | `src/game.rs` | Game history and results |
+| `android/` | Android wrapper: Java activity, manifest, icons, `build.sh` |
 
 Run the tests with `cargo test`. Two slower, ignored tests are useful when
 tuning: `cargo test --release ladder -- --ignored --nocapture` plays the

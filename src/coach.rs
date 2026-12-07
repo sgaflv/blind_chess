@@ -6,7 +6,7 @@
 use crate::board::{Color, Kind, Move, Position, Square, square_name};
 use crate::engine::{self, Rng, mate_in, value};
 use crate::fog::Fog;
-use crate::i18n::Lang;
+use crate::i18n::{Gender, Lang};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub struct TurnRequest {
     pub lang: Lang,
     /// What the player can see: the coach doesn't name hidden pieces.
     pub fog: Fog,
+    /// The computer's grammatical gender (follows the voice).
+    pub gender: Gender,
     /// The player's move and the position before it, if the player just moved.
     pub human_move: Option<(Position, Move)>,
     /// The current position.
@@ -83,7 +85,7 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
 
     if let Some((before, mv)) = req.human_move {
         let history_before = &req.history[..req.history.len().saturating_sub(1)];
-        judge_move(&before, mv, history_before, req.lang, req.fog, &mut rng, &mut comments, &mut summary, stop);
+        judge_move(&before, mv, history_before, req.lang, req.gender, req.fog, &mut rng, &mut comments, &mut summary, stop);
     }
 
     let mut reply = None;
@@ -95,7 +97,7 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
             let mut history = req.history.clone();
             history.push(now.hash());
             if !now.legal_moves().is_empty() {
-                advise(&now, req.human, &history, &req.already_warned, req.lang, &mut rng, &mut comments, &mut summary, stop);
+                advise(&now, req.human, &history, &req.already_warned, req.lang, req.gender, &mut rng, &mut comments, &mut summary, stop);
             }
         }
     }
@@ -241,6 +243,7 @@ fn judge_move(
     mv: Move,
     history: &[u64],
     lang: Lang,
+    me: Gender,
     fog: Fog,
     rng: &mut Rng,
     out: &mut Vec<Comment>,
@@ -278,7 +281,7 @@ fn judge_move(
     }
 
     let text = match quality {
-        "excellent" => pick(rng, lang.excellent()).to_owned(),
+        "excellent" => pick(rng, lang.excellent(me)).to_owned(),
         "good" => {
             if is_castle(before, mv) {
                 lang.castled().to_owned()
@@ -346,6 +349,7 @@ fn advise(
     history: &[u64],
     already_warned: &[Square],
     lang: Lang,
+    me: Gender,
     rng: &mut Rng,
     out: &mut Vec<Comment>,
     summary: &mut Summary,
@@ -376,7 +380,7 @@ fn advise(
     }
     if scored.len() > 1 && best - second >= 150 && best > -200 {
         let text = if captured_piece(pos, best_mv).is_some() {
-            lang.can_win_something()
+            lang.can_win_something(me)
         } else {
             lang.strong_move_exists()
         };
@@ -433,6 +437,7 @@ mod tests {
             level: 5,
             lang: Lang::En,
             fog: Fog::Off,
+            gender: Gender::Female,
             human_move: Some((before, m)),
             pos: after,
             history: vec![before.hash(), after.hash()],
@@ -520,6 +525,7 @@ mod demo {
                 level: 3,
                 lang: Lang::Ru,
                 fog: Fog::Off,
+                gender: Gender::Female,
                 human_move: Some((before, m)),
                 pos: game.pos,
                 history: game.hashes().to_vec(),
