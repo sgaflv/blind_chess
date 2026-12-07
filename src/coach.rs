@@ -7,7 +7,9 @@ use crate::board::{Color, Kind, Move, Position, Square, square_name};
 use crate::engine::{self, Rng, mate_in, value};
 use crate::fog::Fog;
 use crate::i18n::{Gender, Lang};
+use crate::phrases::Picker;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COACH_DEPTH: i32 = 4;
@@ -59,7 +61,12 @@ pub struct TurnRequest {
     pub game_over: bool,
     /// Pieces the player was already warned about last turn (not repeated).
     pub already_warned: Vec<Square>,
+    /// The advice given about the player's last move (not repeated).
+    pub last_idea: Option<Idea>,
     pub seed: u64,
+    /// Chooses phrasings; shared with the app, so it remembers what was
+    /// said in earlier turns.
+    pub phrases: Arc<Mutex<Picker>>,
 }
 
 /// Facts about the turn that the next turn needs.
@@ -70,6 +77,8 @@ pub struct Summary {
     pub quality: Option<&'static str>,
     /// Squares of the player's pieces the coach has warned about.
     pub warned: Vec<Square>,
+    /// The advice given about the player's move, if any.
+    pub idea: Option<Idea>,
 }
 
 pub struct TurnReply {
@@ -83,29 +92,41 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
     let mut comments = Vec::new();
     let mut summary = Summary::default();
 
-    if let Some((before, mv)) = req.human_move {
+    // Judge the player's move first, but word the verdict only once the
+    // computer's reply is known: an explanation like "your rook hangs"
+    // then says either "and I take it" or "I could have taken it".
+    let verdict = req.human_move.map(|(before, mv)| {
         let history_before = &req.history[..req.history.len().saturating_sub(1)];
-        judge_move(&before, mv, history_before, req.lang, req.gender, req.fog, &mut rng, &mut comments, &mut summary, stop);
+        judge_move(&before, mv, history_before, req.fog, &req.already_warned, req.last_idea, &mut rng, stop)
+    });
+
+    let reply = if req.game_over { None } else { engine::choose_move(&req.pos, &req.history, req.level, &mut rng, stop) };
+    let mut phrases = req.phrases.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(v) = verdict {
+        summary.quality = Some(v.quality);
+        let realized = v.reason.as_ref().is_some_and(|r| realized(r, reply, &req.pos, &req.history, stop));
+        if let Some(Explained { reason: Reason::Hangs { sq, .. }, .. }) = &v.reason
+            && !realized
+        {
+            summary.warned.push(*sq);
+        }
+        if let Some(c) = word_verdict(&v, realized, req.lang, req.gender, &mut phrases) {
+            comments.push(c);
+            summary.idea = v.idea.filter(|_| v.reason.is_none());
+        }
     }
 
-    let mut reply = None;
-    if !req.game_over {
-        reply = engine::choose_move(&req.pos, &req.history, req.level, &mut rng, stop);
-        if let Some(m) = reply {
-            comments.push(Comment::new(Tone::Computer, announce(&req.pos, m, req.lang)));
-            let now = req.pos.make_move(m);
-            let mut history = req.history.clone();
-            history.push(now.hash());
-            if !now.legal_moves().is_empty() {
-                advise(&now, req.human, &history, &req.already_warned, req.lang, req.gender, &mut rng, &mut comments, &mut summary, stop);
-            }
+    if let Some(m) = reply {
+        comments.push(Comment::new(Tone::Computer, announce(&req.pos, m, req.lang, &mut phrases)));
+        let now = req.pos.make_move(m);
+        let mut history = req.history.clone();
+        history.push(now.hash());
+        if !now.legal_moves().is_empty() {
+            advise(&now, req.human, &history, &req.already_warned, req.lang, req.gender, &mut rng, &mut phrases, &mut comments, &mut summary, stop);
         }
     }
     TurnReply { reply, comments, summary }
-}
-
-fn pick<'a>(rng: &mut Rng, options: &[&'a str]) -> &'a str {
-    options[rng.below(options.len())]
 }
 
 fn captured_piece(pos: &Position, m: Move) -> Option<Kind> {
@@ -161,6 +182,56 @@ pub enum Reason {
     Threat { reply: Option<String> },
 }
 
+/// A reason, with the computer's reply it is about (if any), so the coach
+/// can tell whether the computer actually plays it.
+#[derive(Clone, Debug)]
+struct Explained {
+    reason: Reason,
+    key: Option<Move>,
+}
+
+/// What the better move would have done (said after "X was a bit better:").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Idea {
+    Check,
+    Castle,
+    /// Saves the player's attacked `kind` on `sq`.
+    Saves { kind: Kind, sq: Square },
+    /// Attacks the computer's `kind` on `sq`.
+    Attacks { kind: Kind, sq: Square },
+    /// Brings a knight or bishop out in the opening.
+    Develops(Kind),
+    /// Occupies the center in the opening.
+    Center,
+    Promotes,
+}
+
+/// What is wrong with the played move itself, by opening rules of thumb.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Concern {
+    EarlyQueen,
+    KingWalk,
+    RookPawn,
+}
+
+/// The coach's verdict on the player's move, before it is put into words.
+struct Verdict {
+    quality: &'static str,
+    best_san: String,
+    /// Mistakes and blunders: why the move was bad.
+    reason: Option<Explained>,
+    /// Small slips: why the better move was better.
+    idea: Option<Idea>,
+    concern: Option<Concern>,
+    missed_mate: bool,
+    /// Something to praise in a good move.
+    castled: bool,
+    won: Option<Kind>,
+    promoted: bool,
+    /// Whether a plain move is worth a remark at all (decided at random).
+    chatty: bool,
+}
+
 /// Finds out why `mv` was worse than `best_mv`, by looking at the
 /// computer's best reply and at what the best move would have done.
 fn explain(
@@ -171,7 +242,7 @@ fn explain(
     history: &[u64],
     fog: Fog,
     stop: &AtomicBool,
-) -> Option<Reason> {
+) -> Option<Explained> {
     let me = before.side;
     let (seen_before, seen_after) = (fog.sees(before, me), fog.sees(after, me));
     let visible = |s: Square| seen_after[s];
@@ -180,8 +251,9 @@ fn explain(
     let replies = engine::analyze(after, &hist, COACH_DEPTH - 1, COACH_TIME / 2, stop);
     let first = replies.first().copied();
     if let Some((reply, score)) = first {
+        let key = Some(reply);
         if let Some(n) = mate_in(score).filter(|&n| n > 0) {
-            return Some(Reason::AllowsMate(n));
+            return Some(Explained { reason: Reason::AllowsMate(n), key });
         }
         if let (Some(victim), Some(attacker)) = (after.board[reply.to].map(|p| p.kind), after.board[reply.from].map(|p| p.kind)) {
             let sq = reply.to;
@@ -195,21 +267,116 @@ fn explain(
                     Hang::Exposed
                 };
                 let attacker = Some(attacker).filter(|_| visible(reply.from));
-                return Some(Reason::Hangs { kind: victim, sq, attacker, how, defended });
+                return Some(Explained { reason: Reason::Hangs { kind: victim, sq, attacker, how, defended }, key });
             }
         }
         if let Some((attacker, targets)) = find_fork(after, reply, me) {
             let by = Some((attacker, after.san(reply))).filter(|_| visible(reply.from));
-            return Some(Reason::Fork { by, targets });
+            return Some(Explained { reason: Reason::Fork { by, targets }, key });
         }
     }
     if let Some(kind) = captured_piece(before, best_mv)
         && captured_piece(before, mv).is_none_or(|k| value(k) < value(kind))
     {
         let kind = Some(kind).filter(|_| seen_before[best_mv.to]);
-        return Some(Reason::MissedCapture { kind, sq: best_mv.to });
+        return Some(Explained { reason: Reason::MissedCapture { kind, sq: best_mv.to }, key: None });
     }
-    first.map(|(reply, _)| Reason::Threat { reply: Some(after.san(reply)).filter(|_| visible(reply.from)) })
+    first.map(|(reply, _)| Explained {
+        reason: Reason::Threat { reply: Some(after.san(reply)).filter(|_| visible(reply.from)) },
+        key: Some(reply),
+    })
+}
+
+/// Whether the computer's actual `reply` does what the reason warned about.
+fn realized(e: &Explained, reply: Option<Move>, pos: &Position, history: &[u64], stop: &AtomicBool) -> bool {
+    let Some(reply) = reply else { return false };
+    match &e.reason {
+        // Any capture of the piece counts, whichever piece takes it.
+        Reason::Hangs { sq, .. } => reply.to == *sq,
+        Reason::MissedCapture { .. } => false,
+        // Another mating move counts too.
+        Reason::AllowsMate(_) => {
+            e.key == Some(reply) || {
+                let now = pos.make_move(reply);
+                let mut hist = history.to_vec();
+                hist.push(now.hash());
+                let scored = engine::analyze(&now, &hist, COACH_DEPTH - 1, COACH_TIME / 2, stop);
+                scored.first().is_some_and(|&(_, score)| mate_in(score).is_some_and(|n| n < 0))
+            }
+        }
+        _ => e.key == Some(reply),
+    }
+}
+
+const CENTER: [Square; 4] = [27, 28, 35, 36];
+
+/// What the better move `best` does that the played `mv` doesn't.
+fn find_idea(before: &Position, mv: Move, best: Move, fog: Fog) -> Option<Idea> {
+    let me = before.side;
+    let played_after = before.make_move(mv);
+    let best_after = before.make_move(best);
+    if best.promo.is_some() && mv.promo.is_none() {
+        return Some(Idea::Promotes);
+    }
+    if is_castle(before, best) && !is_castle(before, mv) {
+        return Some(Idea::Castle);
+    }
+    // A piece under attack that the best move saves and the played one doesn't.
+    for (sq, kind) in threatened_pieces(before, me) {
+        let now_at = |m: Move| if m.from == sq { m.to } else { sq };
+        let safe_after_best = !can_be_won(&best_after, now_at(best));
+        let lost_after_played = can_be_won(&played_after, now_at(mv));
+        if safe_after_best && lost_after_played {
+            return Some(Idea::Saves { kind, sq });
+        }
+    }
+    if before.san(best).ends_with('+') && !before.san(mv).ends_with('+') {
+        return Some(Idea::Check);
+    }
+    // A piece of the computer's that the best move attacks and the player can see.
+    let seen = fog.sees(before, me);
+    let attacked_before = threatened_pieces(before, me.opp());
+    let attacked_played = threatened_pieces(&played_after, me.opp());
+    if let Some(&(sq, kind)) = threatened_pieces(&best_after, me.opp())
+        .iter()
+        .find(|(s, _)| seen[*s] && !attacked_before.iter().any(|a| a.0 == *s) && !attacked_played.iter().any(|a| a.0 == *s))
+    {
+        return Some(Idea::Attacks { kind, sq });
+    }
+    if before.fullmove <= 10 {
+        let home_rank = if me == Color::White { 0 } else { 7 };
+        let develops = |m: Move| {
+            before.board[m.from].filter(|p| matches!(p.kind, Kind::Knight | Kind::Bishop) && m.from / 8 == home_rank).map(|p| p.kind)
+        };
+        if let Some(kind) = develops(best)
+            && develops(mv).is_none()
+        {
+            return Some(Idea::Develops(kind));
+        }
+        if CENTER.contains(&best.to) && !CENTER.contains(&mv.to) {
+            return Some(Idea::Center);
+        }
+    }
+    None
+}
+
+/// Opening rules of thumb the played move breaks (and the best move doesn't).
+fn find_concern(before: &Position, mv: Move, best: Move) -> Option<Concern> {
+    if before.fullmove > 10 || captured_piece(before, mv).is_some() {
+        return None;
+    }
+    let kind = |m: Move| before.board[m.from].map(|p| p.kind);
+    if kind(mv) == Some(Kind::Queen) && kind(best) != Some(Kind::Queen) && before.fullmove <= 6 {
+        return Some(Concern::EarlyQueen);
+    }
+    if kind(mv) == Some(Kind::King) && !is_castle(before, mv) && kind(best) != Some(Kind::King) && !before.in_check(before.side) {
+        return Some(Concern::KingWalk);
+    }
+    let edge = |m: Move| kind(m) == Some(Kind::Pawn) && matches!(m.from % 8, 0 | 7);
+    if edge(mv) && !edge(best) && before.fullmove <= 8 {
+        return Some(Concern::RookPawn);
+    }
+    None
 }
 
 /// Whether `reply` attacks two or more of `me`'s pieces (other than pawns)
@@ -242,23 +409,31 @@ fn judge_move(
     before: &Position,
     mv: Move,
     history: &[u64],
-    lang: Lang,
-    me: Gender,
     fog: Fog,
+    already_warned: &[Square],
+    last_idea: Option<Idea>,
     rng: &mut Rng,
-    out: &mut Vec<Comment>,
-    summary: &mut Summary,
     stop: &AtomicBool,
-) {
+) -> Verdict {
     let scored = engine::analyze(before, history, COACH_DEPTH, COACH_TIME, stop);
-    let Some(&(best_mv, best)) = scored.first() else { return };
+    let mut v = Verdict {
+        quality: "good",
+        best_san: String::new(),
+        reason: None,
+        idea: None,
+        concern: None,
+        missed_mate: false,
+        castled: false,
+        won: None,
+        promoted: false,
+        chatty: false,
+    };
+    let Some(&(best_mv, best)) = scored.first() else { return v };
     let played = scored.iter().find(|(m, _)| *m == mv).map_or(best, |x| x.1);
     let second = scored.get(1).map_or(best, |x| x.1);
     let loss = (best - played).max(0);
-    let best_san = lang.san(&before.san(best_mv));
-    let after = before.make_move(mv);
-
-    let quality = if mv == best_mv || loss <= 15 {
+    v.best_san = before.san(best_mv);
+    v.quality = if mv == best_mv || loss <= 15 {
         if scored.len() > 1 && best - second >= 150 { "excellent" } else { "good" }
     } else if played >= 400 && mate_in(best).is_none() {
         // Still clearly winning: don't nitpick.
@@ -272,77 +447,107 @@ fn judge_move(
     } else {
         "blunder"
     };
-    summary.quality = Some(quality);
-
-    let missed_mate = mate_in(best).is_some_and(|n| n > 0) && mate_in(played).is_none_or(|n| n <= 0);
-    if missed_mate {
-        out.push(Comment::new(Tone::Warning, lang.missed_mate(&best_san)));
-        return;
-    }
-
-    let text = match quality {
-        "excellent" => pick(rng, lang.excellent(me)).to_owned(),
+    v.missed_mate = mate_in(best).is_some_and(|n| n > 0) && mate_in(played).is_none_or(|n| n <= 0);
+    match v.quality {
+        "excellent" => {}
         "good" => {
-            if is_castle(before, mv) {
-                lang.castled().to_owned()
-            } else if let Some(k) = captured_piece(before, mv).filter(|&k| k != Kind::Pawn) {
-                lang.won_piece(k)
-            } else if mv.promo.is_some() {
-                lang.promoted().to_owned()
-            } else if rng.next_f64() < 0.5 {
-                pick(rng, lang.good()).to_owned()
-            } else {
-                return;
-            }
+            v.castled = is_castle(before, mv);
+            v.won = captured_piece(before, mv).filter(|&k| k != Kind::Pawn);
+            v.promoted = mv.promo.is_some();
+            v.chatty = rng.next_f64() < 0.5;
         }
-        "ok" => {
-            if rng.next_f64() < 0.5 {
-                lang.ok_move(&best_san)
-            } else {
-                return;
+        "ok" | "inaccuracy" => {
+            // The same advice as last turn would sound like nagging.
+            v.idea = find_idea(before, mv, best_mv, fog).filter(|&i| Some(i) != last_idea);
+            v.concern = find_concern(before, mv, best_mv);
+            if v.quality == "inaccuracy" {
+                // A concrete tactical reason beats a general one, but naming
+                // the computer's strong reply says little for a small slip.
+                let after = before.make_move(mv);
+                // Nor is a piece the coach already went on about last turn.
+                v.reason = explain(before, mv, &after, best_mv, history, fog, stop).filter(|e| match e.reason {
+                    Reason::Threat { .. } => false,
+                    Reason::Hangs { sq, how: Hang::Left, .. } => !already_warned.contains(&sq),
+                    _ => true,
+                });
             }
+            let explained = v.idea.is_some() || v.concern.is_some() || v.reason.is_some();
+            v.chatty = v.quality == "inaccuracy" || rng.next_f64() < if explained { 0.7 } else { 0.3 };
         }
         _ => {
-            let reason = explain(before, mv, &after, best_mv, history, fog, stop)
-                // Naming my reply explains little for a small slip.
-                .filter(|r| quality != "inaccuracy" || !matches!(r, Reason::Threat { .. }));
-            if let Some(Reason::Hangs { sq, .. }) = reason {
-                summary.warned.push(sq);
-            }
-            let why = match &reason {
-                Some(r) => format!("{} {}", lang.reason(r), lang.better_was(&best_san)),
-                None if quality == "inaccuracy" => lang.slightly_better(&best_san),
-                None => lang.better_was(&best_san),
+            let after = before.make_move(mv);
+            v.reason = explain(before, mv, &after, best_mv, history, fog, stop);
+        }
+    }
+    v
+}
+
+/// Puts the verdict into words, now that the computer's reply is known.
+fn word_verdict(v: &Verdict, realized: bool, lang: Lang, me: Gender, p: &mut Picker) -> Option<Comment> {
+    let best = lang.san(&v.best_san);
+    if v.missed_mate {
+        return Some(Comment::new(Tone::Warning, p.pick("missed_mate", lang.missed_mate(&best))));
+    }
+    let reason = |p: &mut Picker| v.reason.as_ref().map(|e| p.pick("reason", lang.reason(&e.reason, realized, me)));
+    let text = match v.quality {
+        "excellent" => p.pick("excellent", lang.excellent(me)),
+        "good" if v.castled => p.pick("castled", lang.castled()),
+        "good" if v.won.is_some() => p.pick("won_piece", lang.won_piece(v.won.unwrap())),
+        "good" if v.promoted => p.pick("promoted", lang.promoted()),
+        "good" if v.chatty => p.pick("good", lang.good()),
+        "good" => return None,
+        "ok" | "inaccuracy" if !v.chatty => return None,
+        "ok" | "inaccuracy" => {
+            let lead = if v.quality == "ok" {
+                p.pick("ok_lead", lang.ok_lead())
+            } else {
+                p.pick("inaccuracy_lead", lang.inaccuracy_lead())
             };
-            match quality {
-                "inaccuracy" => why,
-                "mistake" => format!("{} {why} {}", pick(rng, lang.mistake()), lang.try_undo()),
-                _ => format!("{} {why} {}", pick(rng, lang.blunder()), lang.try_undo()),
+            if let Some(why) = reason(p) {
+                format!("{lead} {why} {}", p.pick("better_was", lang.better_was(&best)))
+            } else {
+                let better = cap_first(&p.pick("slightly_better", lang.slightly_better(&best, me)));
+                match (v.idea, v.concern) {
+                    (Some(idea), _) => format!("{lead} {better}: {}.", p.pick("idea", lang.idea(&idea))),
+                    (None, Some(c)) => format!("{lead} {} {better}.", p.pick("concern", lang.concern(c))),
+                    (None, None) => format!("{lead} {better}."),
+                }
             }
         }
+        quality => {
+            let lead = if quality == "mistake" { p.pick("mistake", lang.mistake()) } else { p.pick("blunder", lang.blunder()) };
+            let why = reason(p).map(|w| format!(" {w}")).unwrap_or_default();
+            format!("{lead}{why} {} {}", p.pick("better_was", lang.better_was(&best)), p.pick("try_undo", lang.try_undo()))
+        }
     };
-    let tone = match quality {
+    let tone = match v.quality {
         "excellent" | "good" => Tone::Praise,
         "ok" | "inaccuracy" => Tone::Info,
         _ => Tone::Warning,
     };
-    out.push(Comment::new(tone, text));
+    Some(Comment::new(tone, text))
 }
 
-fn announce(pos: &Position, m: Move, lang: Lang) -> String {
+fn cap_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+fn announce(pos: &Position, m: Move, lang: Lang, p: &mut Picker) -> String {
     let san = lang.san(&pos.san(m));
     if is_castle(pos, m) {
-        return lang.i_castle(&san);
+        return p.pick("i_castle", lang.i_castle(&san));
     }
     if let Some(k) = captured_piece(pos, m) {
-        return lang.i_take(k, &square_name(m.to), &san);
+        return p.pick("i_take", lang.i_take(k, &square_name(m.to), &san));
     }
     if san.ends_with('+') {
-        return lang.i_check(&san);
+        return p.pick("i_check", lang.i_check(&san));
     }
-    lang.i_play(&san)
+    p.pick("i_play", lang.i_play(&san))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advise(
     pos: &Position,
     human: Color,
@@ -351,6 +556,7 @@ fn advise(
     lang: Lang,
     me: Gender,
     rng: &mut Rng,
+    p: &mut Picker,
     out: &mut Vec<Comment>,
     summary: &mut Summary,
     stop: &AtomicBool,
@@ -359,42 +565,41 @@ fn advise(
     let Some(&(best_mv, best)) = scored.first() else { return };
     let second = scored.get(1).map_or(best, |x| x.1);
     let threatened = threatened_pieces(pos, human);
-
     let mut said = false;
     if pos.in_check(human) {
-        out.push(Comment::new(Tone::Warning, lang.in_check()));
+        out.push(Comment::new(Tone::Warning, p.pick("in_check", lang.in_check())));
         said = true;
     } else if let Some(&(s, k)) = threatened.first() {
         // Don't nag about the same piece turn after turn.
         let nagged = already_warned.contains(&s) || summary.warned.contains(&s);
         summary.warned.push(s);
         if !nagged {
-            out.push(Comment::new(Tone::Warning, lang.under_attack(k, &square_name(s))));
+            out.push(Comment::new(Tone::Warning, p.pick("under_attack", lang.under_attack(k, &square_name(s)))));
             said = true;
         }
     }
-
     if let Some(n) = mate_in(best).filter(|&n| n > 0) {
-        out.push(Comment::new(Tone::Tip, lang.mate_in(n)));
+        out.push(Comment::new(Tone::Tip, p.pick("mate_in", lang.mate_in(n))));
         return;
     }
     if scored.len() > 1 && best - second >= 150 && best > -200 {
         let text = if captured_piece(pos, best_mv).is_some() {
-            lang.can_win_something(me)
+            p.pick("can_win_something", lang.can_win_something(me))
         } else {
-            lang.strong_move_exists()
+            p.pick("strong_move_exists", lang.strong_move_exists())
         };
         out.push(Comment::new(Tone::Tip, text));
         return;
     }
-    if !said && rng.next_f64() < 0.35
-        && let Some(tip) = opening_tip(pos, human, lang)
+    if !said
+        && rng.next_f64() < 0.35
+        && let Some((key, tips)) = opening_tip(pos, human, lang)
     {
-        out.push(Comment::new(Tone::Tip, tip));
+        out.push(Comment::new(Tone::Tip, p.pick(key, tips)));
     }
 }
 
-fn opening_tip(pos: &Position, human: Color, lang: Lang) -> Option<&'static str> {
+fn opening_tip(pos: &Position, human: Color, lang: Lang) -> Option<(&'static str, Vec<String>)> {
     if pos.fullmove > 12 {
         return None;
     }
@@ -407,11 +612,11 @@ fn opening_tip(pos: &Position, human: Color, lang: Lang) -> Option<&'static str>
     let can_castle = pos.castling & if human == Color::White { 0b0011 } else { 0b1100 } != 0;
 
     if pos.fullmove >= 7 && at_home(4, Kind::King) && can_castle {
-        Some(lang.tip_castle())
+        Some(("tip_castle", lang.tip_castle()))
     } else if pos.fullmove >= 4 && undeveloped >= 3 {
-        Some(lang.tip_develop())
+        Some(("tip_develop", lang.tip_develop()))
     } else if pos.fullmove <= 3 {
-        Some(lang.tip_center())
+        Some(("tip_center", lang.tip_center()))
     } else {
         None
     }
@@ -443,7 +648,9 @@ mod tests {
             history: vec![before.hash(), after.hash()],
             game_over: false,
             already_warned: vec![],
+            last_idea: None,
             seed: 7,
+            phrases: Arc::new(Mutex::new(Picker::new(7))),
         };
         let r = run_turn(req, &AtomicBool::new(false));
         assert_eq!(r.summary.quality, Some("blunder"));
@@ -509,12 +716,17 @@ mod demo {
 
     /// Prints the coach's commentary for a weak simulated player:
     /// `cargo test --release commentary_demo -- --ignored --nocapture`
+    /// (DEMO_SEED and DEMO_LEVEL change the game and the computer's level).
     #[test]
     #[ignore]
     fn commentary_demo() {
-        let mut rng = Rng::new(3);
+        let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let mut rng = Rng::new(env("DEMO_SEED", 3));
+        let level = env("DEMO_LEVEL", 3) as u8;
         let mut game = Game::new();
         let mut warned = Vec::new();
+        let mut last_idea = None;
+        let phrases = Arc::new(Mutex::new(Picker::new(5)));
         while game.outcome().is_none() && game.moves.len() < 40 {
             let before = game.pos;
             let m = engine::choose_move(&before, game.hashes(), 2, &mut rng, &AtomicBool::new(false)).unwrap();
@@ -522,7 +734,7 @@ mod demo {
             game.play(m);
             let req = TurnRequest {
                 human: Color::White,
-                level: 3,
+                level,
                 lang: Lang::Ru,
                 fog: Fog::Off,
                 gender: Gender::Female,
@@ -531,10 +743,13 @@ mod demo {
                 history: game.hashes().to_vec(),
                 game_over: game.outcome().is_some(),
                 already_warned: warned.clone(),
+                last_idea,
                 seed: rng.next_u64(),
+                phrases: phrases.clone(),
             };
             let r = run_turn(req, &AtomicBool::new(false));
             warned = r.summary.warned.clone();
+            last_idea = r.summary.idea;
             for c in r.comments {
                 println!("    [{:?}] {}", c.tone, c.text);
             }

@@ -7,7 +7,7 @@ mod app;
 
 // The game's modules refer to each other as `crate::board` and so on, as in
 // the desktop build, where main.rs is the crate root.
-pub(crate) use app::{board, coach, engine, fog, game, i18n};
+pub(crate) use app::{board, coach, engine, fog, game, i18n, phrases};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn quad_main() {

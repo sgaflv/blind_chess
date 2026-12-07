@@ -4,6 +4,7 @@ pub(crate) mod engine;
 pub(crate) mod fog;
 pub(crate) mod game;
 pub(crate) mod i18n;
+pub(crate) mod phrases;
 pub(crate) mod render;
 pub(crate) mod speech;
 
@@ -16,7 +17,8 @@ use i18n::{Gender, Lang};
 use speech::Speaker;
 use macroquad::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use phrases::Picker;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -172,6 +174,8 @@ struct App {
     last_summary: Summary,
     announced_end: bool,
     rng: Rng,
+    /// Chooses among phrasings, avoiding recent repeats (shared with the coach).
+    phrases: Arc<Mutex<Picker>>,
 }
 
 impl App {
@@ -199,6 +203,7 @@ impl App {
             last_summary: Summary::default(),
             announced_end: false,
             rng: Rng::from_time(),
+            phrases: Arc::new(Mutex::new(Picker::new(Rng::from_time().next_u64()))),
         };
         app.voice_on = app.speaker.available(app.lang);
         // A TV has no mouse: start with the remote's focus on the board.
@@ -264,6 +269,10 @@ impl App {
     }
 
     // ---- game flow ---------------------------------------------------------
+
+    fn pick(&self, key: &'static str, options: Vec<String>) -> String {
+        self.phrases.lock().unwrap_or_else(|e| e.into_inner()).pick(key, options)
+    }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = text.into();
@@ -340,7 +349,8 @@ impl App {
         self.last_summary = Summary::default();
         self.announced_end = false;
         self.comments.clear();
-        self.say(Tone::Info, self.lang.new_game(human, self.level));
+        let text = self.pick("new_game", self.lang.new_game(human, self.level));
+        self.say(Tone::Info, text);
     }
 
     fn undo(&mut self) {
@@ -354,7 +364,8 @@ impl App {
         while self.game.pos.side != self.human && self.game.undo() {}
         self.announced_end = false;
         self.hint = None;
-        self.say(Tone::Info, self.lang.move_taken_back());
+        let text = self.pick("move_taken_back", self.lang.move_taken_back());
+        self.say(Tone::Info, text);
     }
 
     fn play_human(&mut self, mv: Move) {
@@ -381,7 +392,9 @@ impl App {
             history: self.game.hashes().to_vec(),
             game_over,
             already_warned: self.last_summary.warned.clone(),
+            last_idea: self.last_summary.idea,
             seed: self.rng.next_u64(),
+            phrases: self.phrases.clone(),
         };
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -430,9 +443,9 @@ impl App {
         }
         self.announced_end = true;
         let text = match outcome {
-            Outcome::Checkmate { winner } if winner == self.human => self.lang.you_won().to_owned(),
-            Outcome::Checkmate { .. } => self.lang.i_won().to_owned(),
-            draw => self.lang.draw(draw),
+            Outcome::Checkmate { winner } if winner == self.human => self.pick("you_won", self.lang.you_won()),
+            Outcome::Checkmate { .. } => self.pick("i_won", self.lang.i_won()),
+            draw => self.pick("draw", self.lang.draw(draw)),
         };
         self.say(Tone::Result, text);
     }
@@ -448,7 +461,8 @@ impl App {
         {
             h.stage = 2;
             let san = self.lang.san(&self.game.pos.san(h.mv));
-            self.say(Tone::Tip, self.lang.hint_move(&san));
+            let text = self.pick("hint_move", self.lang.hint_move(&san));
+            self.say(Tone::Tip, text);
             return;
         }
         let stop = AtomicBool::new(false);
@@ -457,7 +471,8 @@ impl App {
             && let Some(p) = self.game.pos.board[mv.from]
         {
             self.hint = Some(Hint { hash, mv, stage: 1 });
-            self.say(Tone::Tip, self.lang.hint_piece(p.kind, &square_name(mv.from)));
+            let text = self.pick("hint_piece", self.lang.hint_piece(p.kind, &square_name(mv.from)));
+            self.say(Tone::Tip, text);
         }
     }
 

@@ -1,10 +1,14 @@
 //! Every player-visible text, in English and Russian.
 //!
+//! Coach messages come in many phrasings each (the functions returning
+//! `Vec<String>`); `phrases::Picker` chooses one, avoiding recent repeats.
+//!
 //! Russian lines address the player informally ("ты", as with a child) and
-//! avoid past-tense verbs about the player, whose gender is unknown.
+//! avoid past-tense verbs about the player, whose gender is unknown. The
+//! computer's own past tense follows its voice (`Gender`).
 
 use crate::board::{Color, Kind, square_name};
-use crate::coach::{Hang, Reason};
+use crate::coach::{Concern, Hang, Idea, Reason};
 use crate::fog::Fog;
 use crate::game::Outcome;
 
@@ -16,11 +20,23 @@ pub enum Gender {
     Male,
 }
 
+impl Gender {
+    /// The masculine or feminine form of a word.
+    pub fn of<'a>(self, male: &'a str, female: &'a str) -> &'a str {
+        match self {
+            Gender::Male => male,
+            Gender::Female => female,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     En,
     Ru,
 }
+
+// ---- Russian grammar helpers -----------------------------------------------
 
 /// Russian noun forms of a piece: (nominative, accusative, feminine).
 fn ru_piece(kind: Kind) -> (&'static str, &'static str, bool) {
@@ -34,25 +50,50 @@ fn ru_piece(kind: Kind) -> (&'static str, &'static str, bool) {
     }
 }
 
+fn nom(kind: Kind) -> &'static str {
+    ru_piece(kind).0
+}
+
+fn acc(kind: Kind) -> &'static str {
+    ru_piece(kind).1
+}
+
+/// The form agreeing with the piece's gender: pg(rook, "остался", "осталась").
+fn pg<'a>(kind: Kind, male: &'a str, female: &'a str) -> &'a str {
+    if ru_piece(kind).2 { female } else { male }
+}
+
+/// "его" / "её" for a piece.
+fn it(kind: Kind) -> &'static str {
+    pg(kind, "его", "её")
+}
+
 /// "твой конь" / "твоя ладья".
-fn ru_your(kind: Kind) -> String {
-    let (nom, _, fem) = ru_piece(kind);
-    format!("{} {nom}", if fem { "твоя" } else { "твой" })
+fn your(kind: Kind) -> String {
+    format!("{} {}", pg(kind, "твой", "твоя"), nom(kind))
+}
+
+/// "твоего коня" / "твою ладью".
+fn your_acc(kind: Kind) -> String {
+    format!("{} {}", pg(kind, "твоего", "твою"), acc(kind))
 }
 
 /// "мой конь" / "моя ладья".
-fn ru_my(kind: Kind) -> String {
-    let (nom, _, fem) = ru_piece(kind);
-    format!("{} {nom}", if fem { "моя" } else { "мой" })
+fn my(kind: Kind) -> String {
+    format!("{} {}", pg(kind, "мой", "моя"), nom(kind))
 }
 
-/// Accusative with a possessive stem: "мо" gives "моего коня" / "мою ладью".
-fn ru_acc(stem: &str, kind: Kind) -> String {
-    let (_, acc, fem) = ru_piece(kind);
-    format!("{stem}{} {acc}", if fem { "ю" } else { "его" })
+/// "моего коня" / "мою ладью".
+fn my_acc(kind: Kind) -> String {
+    format!("{} {}", pg(kind, "моего", "мою"), acc(kind))
 }
 
-fn capitalize(s: &str) -> String {
+/// "своего коня" / "свою ладью".
+fn own_acc(kind: Kind) -> String {
+    format!("{} {}", pg(kind, "своего", "свою"), acc(kind))
+}
+
+fn cap(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
@@ -64,6 +105,19 @@ fn ru_moves(n: i32) -> &'static str {
         (2..=4, r) if !(12..=14).contains(&r) => "хода",
         _ => "ходов",
     }
+}
+
+/// "в один ход" / "в 3 хода".
+fn ru_in(n: i32) -> String {
+    if n == 1 { "в один ход".to_owned() } else { format!("в {n} {}", ru_moves(n)) }
+}
+
+fn en_in(n: i32) -> String {
+    if n == 1 { "in one move".to_owned() } else { format!("in {n} moves") }
+}
+
+fn strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
 }
 
 impl Lang {
@@ -107,273 +161,739 @@ impl Lang {
             .collect()
     }
 
-    // ---- judging the player's move ---------------------------------------
+    // ---- praise ---------------------------------------------------------
 
-    pub fn missed_mate(self, best: &str) -> String {
+    pub fn excellent(self, me: Gender) -> Vec<String> {
         match self {
-            Lang::En => format!("You had a checkmate there with {best}! Look for checks first."),
-            Lang::Ru => format!("Здесь был мат: {best}! Всегда сначала ищи шахи."),
+            Lang::En => strings(&[
+                "Excellent move! That was the best move here.",
+                "Wow, great find!",
+                "Brilliant! That's exactly what I was afraid of.",
+                "The strongest move! Keep it up.",
+                "What a move! I didn't see that coming.",
+                "Bravo! You couldn't have played better.",
+                "Spot on! That's the best move.",
+                "Great! That was the one really strong move.",
+                "Well played! Now I'm in trouble.",
+                "A master's move!",
+                "Wow! You see the board like a real chess player.",
+            ]),
+            Lang::Ru => vec![
+                "Превосходно! Это лучший ход в этой позиции.".into(),
+                "Ух ты, отличная находка!".into(),
+                format!("Блестяще! Именно этого я и {}.", me.of("боялся", "боялась")),
+                "Сильнейший ход! Так держать.".into(),
+                format!("Вот это ход! Не {}.", me.of("ожидал", "ожидала")),
+                "Браво! Лучше и не придумаешь.".into(),
+                "Точно в цель! Это лучший ход.".into(),
+                "Здорово! Это был единственный по-настоящему сильный ход.".into(),
+                "Отлично сыграно! Мне теперь непросто.".into(),
+                "Мастерский ход!".into(),
+                "Ого! Ты видишь доску как настоящий шахматист.".into(),
+            ],
         }
     }
 
-    pub fn excellent(self, me: Gender) -> &'static [&'static str] {
-        match (self, me) {
-            (Lang::En, _) => &["Excellent move! That was the best move here.", "Wow, great find!", "Brilliant! That's exactly what I was afraid of."],
-            (Lang::Ru, Gender::Male) => &["Превосходно! Это лучший ход в этой позиции.", "Ух ты, отличная находка!", "Блестяще! Именно этого я и боялся."],
-            (Lang::Ru, Gender::Female) => &["Превосходно! Это лучший ход в этой позиции.", "Ух ты, отличная находка!", "Блестяще! Именно этого я и боялась."],
-        }
-    }
-
-    pub fn good(self) -> &'static [&'static str] {
+    pub fn good(self) -> Vec<String> {
         match self {
-            Lang::En => &["Good move.", "Nice, solid move.", "Good thinking!", "That's a sensible move."],
-            Lang::Ru => &["Хороший ход.", "Неплохо, надёжный ход.", "Хорошо придумано!", "Разумный ход."],
+            Lang::En => strings(&[
+                "Good move.",
+                "Nice, solid move.",
+                "Good thinking!",
+                "That's a sensible move.",
+                "Keep it up!",
+                "That's right.",
+                "Nice idea.",
+                "Well done, a good move.",
+                "A sturdy move.",
+                "I like that move.",
+                "Yes, that's how to play.",
+                "Clever!",
+            ]),
+            Lang::Ru => strings(&[
+                "Хороший ход.",
+                "Неплохо, надёжный ход.",
+                "Хорошо придумано!",
+                "Разумный ход.",
+                "Так держать!",
+                "Правильно.",
+                "Отличная идея.",
+                "Молодец, хороший ход.",
+                "Крепкий ход.",
+                "Мне нравится этот ход.",
+                "Да, так и надо играть.",
+                "Умно!",
+            ]),
         }
     }
 
-    pub fn castled(self) -> &'static str {
-        self.t("Castling - a great way to keep your king safe!", "Рокировка — отличный способ спрятать короля!")
-    }
-
-    pub fn won_piece(self, kind: Kind) -> String {
+    pub fn castled(self) -> Vec<String> {
         match self {
-            Lang::En => format!("Nice, you won my {}!", kind.name()),
-            Lang::Ru => format!("Отлично, ты забираешь {}!", ru_acc("мо", kind)),
+            Lang::En => strings(&[
+                "Castling - a great way to keep your king safe!",
+                "Your king is safe and your rook joins the game. Great!",
+                "Castled! Your king can relax now.",
+                "Right: castling both protects the king and develops the rook.",
+                "The king is tucked away safely. Well done!",
+                "Nice castling: the king is well hidden.",
+            ]),
+            Lang::Ru => strings(&[
+                "Рокировка — отличный способ спрятать короля!",
+                "Король в безопасности, а ладья вступает в игру. Отлично!",
+                "Рокировка! Теперь твоему королю спокойнее.",
+                "Правильно: рокировка — это и защита короля, и развитие ладьи.",
+                "Король спрятался в домик. Молодец!",
+                "Хорошая рокировка: король надёжно укрыт.",
+            ]),
         }
     }
 
-    pub fn promoted(self) -> &'static str {
-        self.t("A new queen! Well done.", "Новый ферзь! Молодец.")
-    }
-
-    pub fn ok_move(self, best: &str) -> String {
+    pub fn won_piece(self, kind: Kind) -> Vec<String> {
         match self {
-            Lang::En => format!("Not bad. {best} was a little stronger, though."),
-            Lang::Ru => format!("Неплохо. Но ход {best} был чуть сильнее."),
-        }
-    }
-
-    pub fn slightly_better(self, best: &str) -> String {
-        match self {
-            Lang::En => format!("{best} would have been a bit better."),
-            Lang::Ru => format!("Ход {best} был бы немного лучше."),
-        }
-    }
-
-    pub fn better_was(self, best: &str) -> String {
-        match self {
-            Lang::En => format!("{best} was better."),
-            Lang::Ru => format!("Лучше было {best}."),
-        }
-    }
-
-    /// Explains a weak move to the player.
-    pub fn reason(self, reason: &Reason) -> String {
-        let ru = self == Lang::Ru;
-        match reason {
-            Reason::AllowsMate(1) => self.t("Now I can checkmate you in one move!", "Теперь я могу поставить тебе мат в один ход!").to_owned(),
-            Reason::AllowsMate(n) if ru => format!("Теперь я могу поставить тебе мат в {n} {}!", ru_moves(*n)),
-            Reason::AllowsMate(n) => format!("Now I can checkmate you in {n} moves!"),
-            Reason::Hangs { kind, sq, attacker, how, defended } => {
-                let sq = square_name(*sq);
-                let kind = *kind;
-                let still = *how == Hang::Left;
-                if *defended {
-                    // Protected, but by a more valuable piece: the trade loses.
-                    return match (self, attacker) {
-                        (Lang::En, Some(a)) => format!(
-                            "My {} can {}take your {} on {sq}, and a {} is worth less than a {}.",
-                            a.name(),
-                            if still { "still " } else { "" },
-                            kind.name(),
-                            a.name(),
-                            kind.name()
-                        ),
-                        (Lang::En, None) => format!(
-                            "A cheaper piece of mine can {}take your {} on {sq}.",
-                            if still { "still " } else { "" },
-                            kind.name()
-                        ),
-                        (Lang::Ru, Some(a)) => format!(
-                            "{} {}может забрать {} на {sq}, а {} стоит меньше, чем {}.",
-                            capitalize(&ru_my(*a)),
-                            if still { "всё ещё " } else { "" },
-                            ru_acc("тво", kind),
-                            ru_piece(*a).0,
-                            ru_piece(kind).0
-                        ),
-                        (Lang::Ru, None) => format!(
-                            "{} на {sq} {}может забрать моя фигура подешевле.",
-                            capitalize(&ru_acc("тво", kind)),
-                            if still { "всё ещё " } else { "" }
-                        ),
-                    };
-                }
-                match self {
-                    Lang::En => {
-                        let lead = match how {
-                            Hang::Moved => format!("Your {} on {sq} has no protection", kind.name()),
-                            Hang::Left => format!("Your {} on {sq} is still under attack", kind.name()),
-                            Hang::Exposed => format!("Now your {} on {sq} has no protection", kind.name()),
-                        };
-                        match attacker {
-                            Some(a) => format!("{lead} - my {} can take it.", a.name()),
-                            None => format!("{lead} - one of my pieces can take it."),
-                        }
-                    }
-                    Lang::Ru => {
-                        let lead = match how {
-                            Hang::Moved => format!("{} на {sq} без защиты", capitalize(&ru_your(kind))),
-                            Hang::Left => format!("{} на {sq} всё ещё под ударом", capitalize(&ru_your(kind))),
-                            Hang::Exposed => format!("Теперь {} на {sq} без защиты", ru_your(kind)),
-                        };
-                        let it = if ru_piece(kind).2 { "её" } else { "его" };
-                        let who = attacker.map_or("моя фигура".to_owned(), ru_my);
-                        format!("{lead} — {who} может {it} забрать.")
-                    }
-                }
+            Lang::En => {
+                let k = kind.name();
+                vec![
+                    format!("Nice, you won my {k}!"),
+                    format!("Got it! My {k} leaves the board."),
+                    format!("Ouch! You take my {k}."),
+                    format!("A good catch - my {k}!"),
+                    format!("My {k} is gone..."),
+                    format!("You win my {k}. Great!"),
+                    format!("Taking my {k} was a great idea!"),
+                    format!("Oh no, my {k} was easy prey."),
+                ]
             }
-            Reason::Fork { by, targets: [a, b] } => match (self, by) {
-                (Lang::En, Some((k, reply))) => {
-                    format!("Now my {} can attack your {} and your {} at once with {reply}.", k.name(), a.name(), b.name())
-                }
-                (Lang::En, None) => format!("Now I have a move that attacks your {} and your {} at once.", a.name(), b.name()),
-                (Lang::Ru, Some((k, reply))) => format!(
-                    "Теперь {} может напасть сразу на {} и {} ходом {}.",
-                    ru_my(*k),
-                    ru_acc("тво", *a),
-                    ru_acc("тво", *b),
-                    self.san(reply)
-                ),
-                (Lang::Ru, None) => format!(
-                    "Теперь у меня есть ход, который нападает сразу на {} и {}.",
-                    ru_acc("тво", *a),
-                    ru_acc("тво", *b)
-                ),
-            },
-            Reason::MissedCapture { kind, sq } => {
-                let sq = square_name(*sq);
-                match (self, kind) {
-                    (Lang::En, Some(k)) => format!("You could have taken my {} on {sq}.", k.name()),
-                    (Lang::En, None) => format!("You could have taken my piece on {sq}."),
-                    (Lang::Ru, Some(k)) => format!("Можно было забрать {} на {sq}.", ru_acc("мо", *k)),
-                    (Lang::Ru, None) => format!("Можно было забрать мою фигуру на {sq}."),
-                }
+            Lang::Ru => vec![
+                format!("Отлично, ты забираешь {}!", my_acc(kind)),
+                format!("Есть! {} уходит с доски.", cap(&my(kind))),
+                format!("Ай! Ты забираешь {}.", my_acc(kind)),
+                format!("Хороший улов — {}!", nom(kind)),
+                format!("{} {}...", cap(&my(kind)), pg(kind, "пропал", "пропала")),
+                format!("Ты выигрываешь {}. Здорово!", my_acc(kind)),
+                format!("Забрать {} — отличная идея!", my_acc(kind)),
+                format!("Эх, {} {} лёгкой добычей.", my(kind), pg(kind, "оказался", "оказалась")),
+            ],
+        }
+    }
+
+    pub fn promoted(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "A new queen! Well done.",
+                "Your pawn made it all the way! Great.",
+                "Promotion! Now you're much stronger.",
+                "From pawn to queen - what a journey!",
+                "A new piece on the board. Excellent!",
+                "The pawn reached the last rank. Bravo!",
+            ]),
+            Lang::Ru => strings(&[
+                "Новый ферзь! Молодец.",
+                "Пешка дошла до конца доски! Здорово.",
+                "Превращение! Теперь ты гораздо сильнее.",
+                "Из пешки в ферзи — вот это путь!",
+                "Новая фигура на доске. Отлично!",
+                "Пешка добралась до последней горизонтали. Браво!",
+            ]),
+        }
+    }
+
+    // ---- small slips: "ok" and inaccuracies -----------------------------
+
+    /// Opening words for an acceptable but not best move.
+    pub fn ok_lead(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Not bad.",
+                "A decent move.",
+                "That works.",
+                "That's possible too.",
+                "Quite reasonable.",
+                "That'll do.",
+                "Not a bad idea.",
+                "That's playable.",
+                "A normal move.",
+                "Interesting.",
+            ]),
+            Lang::Ru => strings(&[
+                "Неплохо.",
+                "Нормальный ход.",
+                "Годится.",
+                "Так тоже можно.",
+                "Вполне разумно.",
+                "Сойдёт.",
+                "Неплохая идея.",
+                "Так играть можно.",
+                "Ход нормальный.",
+                "Интересно.",
+            ]),
+        }
+    }
+
+    /// Opening words for an inaccuracy.
+    pub fn inaccuracy_lead(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Not quite accurate.",
+                "Not the strongest move.",
+                "You could have played better.",
+                "This move is a little weaker than it could be.",
+                "A small inaccuracy.",
+                "Almost, but not quite.",
+                "Not bad, but not the best.",
+                "Could be better.",
+            ]),
+            Lang::Ru => strings(&[
+                "Неточно.",
+                "Не самый сильный ход.",
+                "Можно было сыграть лучше.",
+                "Этот ход чуть слабее, чем мог бы быть.",
+                "Небольшая неточность.",
+                "Почти, но не совсем.",
+                "Ход неплохой, но не лучший.",
+                "Можно и лучше.",
+            ]),
+        }
+    }
+
+    /// "X was a bit stronger", without the final full stop: an
+    /// explanation may follow after a colon.
+    pub fn slightly_better(self, best: &str, me: Gender) -> Vec<String> {
+        match self {
+            Lang::En => vec![
+                format!("{best} was a little stronger"),
+                format!("{best} was slightly better"),
+                format!("even more precise was {best}"),
+                format!("I would have played {best}"),
+                format!("{best} was worth considering"),
+                format!("{best} would have been a bit more precise"),
+                format!("a bit better was {best}"),
+                format!("{best} was stronger"),
+            ],
+            Lang::Ru => vec![
+                format!("Чуть сильнее был ход {best}"),
+                format!("Немного лучше было {best}"),
+                format!("Ещё точнее — {best}"),
+                format!("Я бы {} {best}", me.of("сыграл", "сыграла")),
+                format!("Стоило подумать о ходе {best}"),
+                format!("Ход {best} был бы чуть точнее"),
+                format!("Чуть лучше — {best}"),
+                format!("Посильнее был ход {best}"),
+            ],
+        }
+    }
+
+    /// Why the better move is better (follows `slightly_better` after a colon).
+    pub fn idea(self, idea: &Idea) -> Vec<String> {
+        match (self, idea) {
+            (Lang::En, Idea::Check) => strings(&["it gives check", "with check, leaving me fewer options", "it checks my king and takes the initiative"]),
+            (Lang::Ru, Idea::Check) => strings(&["он объявляет шах", "с шахом — так у меня меньше выбора", "он ставит шах и перехватывает инициативу"]),
+            (Lang::En, Idea::Castle) => strings(&["castling would hide your king", "it was time to tuck the king away", "after castling the king is safe"]),
+            (Lang::Ru, Idea::Castle) => strings(&["рокировка надёжно спрятала бы короля", "пора было спрятать короля", "после рокировки король в безопасности"]),
+            (Lang::En, Idea::Saves { kind, sq }) => {
+                let (k, s) = (kind.name(), square_name(*sq));
+                vec![
+                    format!("it saves your {k} on {s}"),
+                    format!("your {k} on {s} is under attack and needs looking after"),
+                    format!("it takes care of your {k} on {s}"),
+                ]
             }
-            Reason::Threat { reply } => match (self, reply) {
-                (Lang::En, Some(r)) => format!("Now I have a strong move: {r}."),
-                (Lang::En, None) => "Now I have a strong move.".to_owned(),
-                (Lang::Ru, Some(r)) => format!("Теперь у меня есть сильный ход: {}.", self.san(r)),
-                (Lang::Ru, None) => "Теперь у меня есть сильный ход.".to_owned(),
-            },
+            (Lang::Ru, Idea::Saves { kind, sq }) => {
+                let s = square_name(*sq);
+                vec![
+                    format!("он спасает {} на {s}", your_acc(*kind)),
+                    format!("{} на {s} под ударом, о {} стоило позаботиться", your(*kind), pg(*kind, "нём", "ней")),
+                    format!("так {} на {s} {} бы в безопасности", your(*kind), pg(*kind, "был", "была")),
+                ]
+            }
+            (Lang::En, Idea::Attacks { kind, sq }) => {
+                let (k, s) = (kind.name(), square_name(*sq));
+                vec![format!("it attacks my {k} on {s}"), format!("it goes after my {k} on {s}"), format!("then my {k} on {s} would be in danger")]
+            }
+            (Lang::Ru, Idea::Attacks { kind, sq }) => {
+                let s = square_name(*sq);
+                vec![
+                    format!("он нападает на {} на {s}", my_acc(*kind)),
+                    format!("он атакует {} на {s}", my_acc(*kind)),
+                    format!("так {} на {s} {} бы под ударом", my(*kind), pg(*kind, "оказался", "оказалась")),
+                ]
+            }
+            (Lang::En, Idea::Develops(kind)) => {
+                let k = kind.name();
+                vec![
+                    format!("it brings your {k} into play"),
+                    format!("that way your {k} joins the game sooner"),
+                    "in the opening it's important to bring out your pieces".to_owned(),
+                ]
+            }
+            (Lang::Ru, Idea::Develops(kind)) => vec![
+                format!("он выводит в игру {}", acc(*kind)),
+                format!("так {} быстрее вступает в игру", nom(*kind)),
+                "в начале партии важно выводить фигуры".to_owned(),
+            ],
+            (Lang::En, Idea::Center) => strings(&["it takes the center", "that way you hold the center more firmly", "the center is the most important place in the opening"]),
+            (Lang::Ru, Idea::Center) => strings(&["он занимает центр", "так ты крепче держишь центр", "центр доски — самое важное место в начале партии"]),
+            (Lang::En, Idea::Promotes) => strings(&["it makes a new queen", "the pawn becomes a queen"]),
+            (Lang::Ru, Idea::Promotes) => strings(&["он проводит пешку в ферзи", "пешка становится ферзём"]),
         }
     }
 
-    pub fn mistake(self) -> &'static [&'static str] {
+    /// What is wrong with the played move itself (a whole sentence).
+    pub fn concern(self, concern: Concern) -> Vec<String> {
+        match (self, concern) {
+            (Lang::En, Concern::EarlyQueen) => strings(&[
+                "It's too early for the queen: she's easy to attack.",
+                "In the opening it's better to keep the queen safe - I'll chase her around.",
+                "Bringing the queen out early rarely helps: knights and bishops first.",
+            ]),
+            (Lang::Ru, Concern::EarlyQueen) => strings(&[
+                "Ферзя рано выводить: его легко атаковать.",
+                "В начале партии ферзя лучше беречь — я буду его гонять.",
+                "Ранний выход ферзя редко помогает: сначала кони и слоны.",
+            ]),
+            (Lang::En, Concern::KingWalk) => strings(&[
+                "Better to castle than to walk the king around.",
+                "Moving the king takes away the right to castle.",
+                "In the opening the king is better off staying home.",
+            ]),
+            (Lang::Ru, Concern::KingWalk) => strings(&[
+                "Королю лучше сделать рокировку, чем гулять самому.",
+                "Ход королём лишает права на рокировку.",
+                "В начале партии королю лучше сидеть дома.",
+            ]),
+            (Lang::En, Concern::RookPawn) => strings(&[
+                "Edge pawn moves do little in the opening.",
+                "An edge pawn isn't the most useful move early on.",
+                "In the opening the center matters more than the edges.",
+            ]),
+            (Lang::Ru, Concern::RookPawn) => strings(&[
+                "Ходы крайними пешками в начале партии мало что дают.",
+                "Крайняя пешка — не самый полезный ход в начале.",
+                "В начале важнее центр, а не края доски.",
+            ]),
+        }
+    }
+
+    // ---- mistakes ---------------------------------------------------------
+
+    pub fn missed_mate(self, best: &str) -> Vec<String> {
         match self {
-            Lang::En => &["Careful, that's a mistake.", "That's not the best move."],
-            Lang::Ru => &["Осторожно, это ошибка.", "Это не лучший ход."],
+            Lang::En => vec![
+                format!("You had a checkmate there, starting with {best}! Look for checks first."),
+                format!("{best} would have led to checkmate! Always look for checks."),
+                format!("Checkmate was so close: {best}!"),
+                format!("There was a mate here, starting with {best}."),
+                format!("Phew, lucky me: {best} led to checkmate."),
+                format!("{best} was the way to checkmate. Look for checks first!"),
+                format!("A missed mate! It started with {best}."),
+                format!("Look closer: {best} would have won the game."),
+            ],
+            Lang::Ru => vec![
+                format!("Здесь был путь к мату: {best}! Всегда сначала ищи шахи."),
+                format!("Ход {best} вёл к мату! Перед каждым ходом проверяй шахи."),
+                format!("Мат был совсем рядом: {best}!"),
+                format!("А ведь здесь можно было поставить мат, начиная с хода {best}."),
+                format!("Ух, мне повезло: ход {best} вёл к мату."),
+                format!("Был ход {best}, и он вёл к мату. Ищи шахи в первую очередь!"),
+                format!("Пропущен мат! Начать нужно было с хода {best}."),
+                format!("Смотри внимательнее: ход {best} выигрывал партию."),
+            ],
         }
     }
 
-    pub fn blunder(self) -> &'static [&'static str] {
+    pub fn mistake(self) -> Vec<String> {
         match self {
-            Lang::En => &["Oops! That was a blunder.", "Uh-oh, that move loses material."],
-            Lang::Ru => &["Ой! Это грубая ошибка.", "Ой-ой, этот ход теряет материал."],
+            Lang::En => strings(&[
+                "Careful, that's a mistake.",
+                "That's not the best move.",
+                "Oops, a mistake!",
+                "This move is a mistake.",
+                "There's a mistake here.",
+                "That's not how to play this.",
+                "An unlucky move.",
+                "That's a mistake - let's see why.",
+                "Whoops, that's a slip.",
+                "Attention: that's a mistake.",
+            ]),
+            Lang::Ru => strings(&[
+                "Осторожно, это ошибка.",
+                "Это не лучший ход.",
+                "Ой, ошибка!",
+                "Этот ход — ошибка.",
+                "Тут ошибка.",
+                "Так играть не стоило.",
+                "Неудачный ход.",
+                "Это ошибка, давай разберёмся.",
+                "Ошибочка вышла.",
+                "Внимание: это ошибка.",
+            ]),
         }
     }
 
-    pub fn try_undo(self) -> &'static str {
-        self.t("You can press Undo to try again.", "Нажми «Ход назад», чтобы попробовать снова.")
+    pub fn blunder(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Oops! That was a blunder.",
+                "Uh-oh, that move loses material.",
+                "Oh no, a serious mistake!",
+                "That's a blunder!",
+                "Ouch, that's a big mistake.",
+                "A risky move - and an unlucky one.",
+                "What a slip!",
+                "Trouble: this move loses a lot.",
+                "Stop! That's a big mistake.",
+                "Oops! That's how games get lost.",
+            ]),
+            Lang::Ru => strings(&[
+                "Ой! Это грубая ошибка.",
+                "Ой-ой, этот ход теряет материал.",
+                "Ай-ай-ай, серьёзная ошибка!",
+                "Это зевок!",
+                "Ох, это большая ошибка.",
+                "Опасный ход — и неудачный.",
+                "Вот это промах!",
+                "Беда: этот ход многое теряет.",
+                "Стоп! Это грубая ошибка.",
+                "Упс! Так можно и проиграть.",
+            ]),
+        }
+    }
+
+    pub fn better_was(self, best: &str) -> Vec<String> {
+        match self {
+            Lang::En => vec![
+                format!("{best} was better."),
+                format!("The right move was {best}."),
+                format!("You should have played {best}."),
+                format!("{best} was stronger."),
+                format!("{best} was much better."),
+                format!("{best} would have saved the day."),
+                format!("Better was {best}."),
+                format!("A good option was {best}."),
+            ],
+            Lang::Ru => vec![
+                format!("Лучше было {best}."),
+                format!("Правильно было {best}."),
+                format!("Нужно было сыграть {best}."),
+                format!("Сильнее был ход {best}."),
+                format!("Ход {best} был гораздо лучше."),
+                format!("Выручал ход {best}."),
+                format!("Надо было {best}."),
+                format!("Хороший вариант был {best}."),
+            ],
+        }
+    }
+
+    pub fn try_undo(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "You can press Undo to try again.",
+                "You can take the move back with Undo.",
+                "Want to replay it? Press Undo.",
+                "Try again - there's the Undo button.",
+                "No worries: Undo fixes everything.",
+                "If you like, take it back and find a better move.",
+                "Undo gives you a second chance.",
+                "You may take it back: press Undo.",
+            ]),
+            Lang::Ru => strings(&[
+                "Нажми «Ход назад», чтобы попробовать снова.",
+                "Можешь вернуть ход кнопкой «Ход назад».",
+                "Хочешь переиграть? Нажми «Ход назад».",
+                "Попробуй ещё раз — есть кнопка «Ход назад».",
+                "Не страшно: «Ход назад» всё исправит.",
+                "Если хочешь, верни ход и найди лучший.",
+                "Кнопка «Ход назад» даст вторую попытку.",
+                "Можно переходить: нажми «Ход назад».",
+            ]),
+        }
+    }
+
+    /// Explains a weak move. `realized`: the computer's reply really does
+    /// what the reason says (it is announced right after), so the text says
+    /// "and I'm doing it"; otherwise it says what the computer could have done.
+    pub fn reason(self, reason: &Reason, realized: bool, me: Gender) -> Vec<String> {
+        match self {
+            Lang::En => en_reason(reason, realized),
+            Lang::Ru => ru_reason(reason, realized, me),
+        }
     }
 
     // ---- the computer's move ---------------------------------------------
 
-    pub fn i_castle(self, san: &str) -> String {
+    pub fn i_castle(self, san: &str) -> Vec<String> {
         match self {
-            Lang::En => format!("I castle ({san})."),
-            Lang::Ru => format!("Я делаю рокировку ({san})."),
+            Lang::En => vec![
+                format!("I castle ({san})."),
+                format!("Hiding my king: {san}."),
+                format!("Castling! ({san})"),
+                format!("My king goes somewhere safe: {san}."),
+                format!("Time for me to castle too: {san}."),
+            ],
+            Lang::Ru => vec![
+                format!("Я делаю рокировку ({san})."),
+                format!("Прячу короля: {san}."),
+                format!("Рокировка! ({san})"),
+                format!("Мой король уходит в безопасное место: {san}."),
+                format!("Пора и мне сделать рокировку: {san}."),
+            ],
         }
     }
 
-    pub fn i_take(self, kind: Kind, square: &str, san: &str) -> String {
+    pub fn i_take(self, kind: Kind, square: &str, san: &str) -> Vec<String> {
         match self {
-            Lang::En => format!("I take your {} on {square} ({san}).", kind.name()),
-            Lang::Ru => format!("Я беру {} на {square} ({san}).", ru_acc("тво", kind)),
+            Lang::En => {
+                let k = kind.name();
+                vec![
+                    format!("I take your {k} on {square} ({san})."),
+                    format!("I capture your {k} on {square} ({san})."),
+                    format!("{san}: I take your {k}."),
+                    format!("Taking your {k} on {square}: {san}."),
+                    format!("Your {k} on {square} is mine! ({san})"),
+                    format!("Yum! I'll have your {k} on {square} ({san})."),
+                    format!("Your {k} on {square} leaves the board ({san})."),
+                ]
+            }
+            Lang::Ru => vec![
+                format!("Я беру {} на {square} ({san}).", your_acc(kind)),
+                format!("Забираю {} на {square} ({san}).", your_acc(kind)),
+                format!("{san}: забираю {}.", your_acc(kind)),
+                format!("Беру {} на {square}: {san}.", your_acc(kind)),
+                format!("{} на {square} — {}! ({san})", cap(&your(kind)), pg(kind, "мой", "моя")),
+                format!("Ам! Съем-ка я {} на {square} ({san}).", your_acc(kind)),
+                format!("{} на {square} уходит с доски ({san}).", cap(&your(kind))),
+            ],
         }
     }
 
-    pub fn i_check(self, san: &str) -> String {
+    pub fn i_check(self, san: &str) -> Vec<String> {
         match self {
-            Lang::En => format!("{san} - check!"),
-            Lang::Ru => format!("{san} — шах!"),
+            Lang::En => vec![
+                format!("{san} - check!"),
+                format!("Check! {san}."),
+                format!("{san}, and that's check."),
+                format!("Watch out, check: {san}."),
+                format!("My move {san} - check to your king!"),
+                format!("Check! My move: {san}."),
+            ],
+            Lang::Ru => vec![
+                format!("{san} — шах!"),
+                format!("Шах! {san}."),
+                format!("{san}, и это шах."),
+                format!("Внимание, шах: {san}."),
+                format!("Мой ход {san} — шах твоему королю!"),
+                format!("Шах! Мой ход: {san}."),
+            ],
         }
     }
 
-    pub fn i_play(self, san: &str) -> String {
+    pub fn i_play(self, san: &str) -> Vec<String> {
         match self {
-            Lang::En => format!("I play {san}."),
-            Lang::Ru => format!("Мой ход: {san}."),
+            Lang::En => vec![
+                format!("I play {san}."),
+                format!("My move: {san}."),
+                format!("I answer {san}."),
+                format!("My reply is {san}."),
+                format!("I'll play {san}."),
+                format!("Let's see... {san}."),
+                format!("I choose {san}."),
+                format!("All right, {san}."),
+                format!("I go {san}."),
+                format!("And I play {san}."),
+            ],
+            Lang::Ru => vec![
+                format!("Мой ход: {san}."),
+                format!("Я хожу {san}."),
+                format!("Отвечаю: {san}."),
+                format!("Мой ответ — {san}."),
+                format!("Сыграю {san}."),
+                format!("Пожалуй, {san}."),
+                format!("Я выбираю {san}."),
+                format!("Так, {san}."),
+                format!("Иду {san}."),
+                format!("А я — {san}."),
+            ],
         }
     }
 
     // ---- advice before the player's move ---------------------------------
 
-    pub fn in_check(self) -> &'static str {
-        self.t("You're in check! You must protect your king.", "Тебе шах! Нужно защитить короля.")
-    }
-
-    pub fn under_attack(self, kind: Kind, square: &str) -> String {
+    pub fn in_check(self) -> Vec<String> {
         match self {
-            Lang::En => format!("Careful with your {} on {square} - it's under attack!", kind.name()),
-            Lang::Ru => format!("Осторожно: {} на {square} под ударом!", ru_your(kind)),
+            Lang::En => strings(&[
+                "You're in check! You must protect your king.",
+                "Check! Your king is in danger - save him.",
+                "Your king is in check. What will you do?",
+                "Check! You can move the king, block, or take the attacking piece.",
+                "Your king is in check - protect him first.",
+                "Attention: check!",
+                "Check to your king! Find a defense.",
+                "Check! Think about the best way out.",
+            ]),
+            Lang::Ru => strings(&[
+                "Тебе шах! Нужно защитить короля.",
+                "Шах! Король в опасности — спасай его.",
+                "Твоему королю шах. Что будешь делать?",
+                "Шах! Можно уйти королём, закрыться или забрать атакующую фигуру.",
+                "Король под шахом — сначала нужно его защитить.",
+                "Внимание: шах!",
+                "Шах твоему королю! Ищи защиту.",
+                "Шах! Подумай, как лучше от него уйти.",
+            ]),
         }
     }
 
-    pub fn mate_in(self, n: i32) -> String {
+    pub fn under_attack(self, kind: Kind, square: &str) -> Vec<String> {
         match self {
             Lang::En => {
-                let moves = if n == 1 { "one move".to_owned() } else { format!("{n} moves") };
-                format!("You can checkmate me in {moves}! Can you find it?")
+                let k = kind.name();
+                vec![
+                    format!("Careful with your {k} on {square} - it's under attack!"),
+                    format!("Your {k} on {square} is in danger!"),
+                    format!("Look: I'm attacking your {k} on {square}."),
+                    format!("Your {k} on {square} is threatened - protect it or move it."),
+                    format!("Look after your {k} on {square}!"),
+                    format!("Watch out: your {k} on {square} can be taken."),
+                    format!("I think your {k} on {square} is in trouble."),
+                    format!("Your {k} on {square} is hanging! How will you save it?"),
+                ]
+            }
+            Lang::Ru => vec![
+                format!("Осторожно: {} на {square} под ударом!", your(kind)),
+                format!("{} на {square} в опасности!", cap(&your(kind))),
+                format!("Смотри: я нападаю на {} на {square}.", your_acc(kind)),
+                format!("{} на {square} под угрозой — защити {} или уведи.", cap(&your(kind)), it(kind)),
+                format!("Береги {} на {square}!", own_acc(kind)),
+                format!("Внимание: {} на {square} могут забрать.", your_acc(kind)),
+                format!("Кажется, {} на {square} в беде.", your(kind)),
+                format!("{} на {square} висит! Подумай, как {} спасти.", cap(&your(kind)), it(kind)),
+            ],
+        }
+    }
+
+    pub fn mate_in(self, n: i32) -> Vec<String> {
+        match self {
+            Lang::En => {
+                let m = en_in(n);
+                vec![
+                    format!("You can checkmate me {m}! Can you find it?"),
+                    format!("Attention: you have a mate {m}!"),
+                    format!("Uh-oh, I think I'm facing mate {m}. Do you see it?"),
+                    format!("There's a mate {m} here - try to find it!"),
+                    format!("Mate {m}! Look for checks."),
+                    format!("My king is in danger: you have mate {m}."),
+                ]
             }
             Lang::Ru => {
-                let moves = if n == 1 { "один ход".to_owned() } else { format!("{n} {}", ru_moves(n)) };
-                format!("Ты можешь поставить мне мат в {moves}! Найдёшь?")
+                let m = ru_in(n);
+                vec![
+                    format!("Ты можешь поставить мне мат {m}! Найдёшь?"),
+                    format!("Внимание: у тебя есть мат {m}!"),
+                    format!("Ой-ой, кажется, мне грозит мат {m}. Видишь его?"),
+                    format!("Здесь есть мат {m} — попробуй найти!"),
+                    format!("Мат {m}! Ищи шахи."),
+                    format!("Мой король в опасности: у тебя мат {m}."),
+                ]
             }
         }
     }
 
-    pub fn can_win_something(self, me: Gender) -> &'static str {
-        match (self, me) {
-            (Lang::En, _) => "I think I made a mistake... Look carefully: can you win something?",
-            (Lang::Ru, Gender::Male) => "Кажется, я ошибся... Посмотри внимательно: можно что-нибудь выиграть?",
-            (Lang::Ru, Gender::Female) => "Кажется, я ошиблась... Посмотри внимательно: можно что-нибудь выиграть?",
+    pub fn can_win_something(self, me: Gender) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "I think I made a mistake... Look carefully: can you win something?",
+                "Oops, I think I left something hanging. Can you find it?",
+                "Look carefully - one of my pieces is badly placed.",
+                "It seems one of my pieces can be taken. Do you see which?",
+                "You can win material here. Search!",
+                "I was too hasty... There's something to grab!",
+            ]),
+            Lang::Ru => vec![
+                format!("Кажется, я {}... Посмотри внимательно: можно что-нибудь выиграть?", me.of("ошибся", "ошиблась")),
+                format!("Ой, я, кажется, что-то {}. Найдёшь?", me.of("зевнул", "зевнула")),
+                "Посмотри внимательно — у меня что-то плохо стоит.".into(),
+                "Похоже, мою фигуру можно забрать. Видишь какую?".into(),
+                "Здесь можно выиграть материал. Ищи!".into(),
+                format!("Я {}... Есть чем поживиться!", me.of("поторопился", "поторопилась")),
+            ],
         }
     }
 
-    pub fn strong_move_exists(self) -> &'static str {
-        self.t("There's a really strong move here. Try to find it!", "Здесь есть очень сильный ход. Попробуй его найти!")
+    pub fn strong_move_exists(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "There's a really strong move here. Try to find it!",
+                "Don't hurry: there's an excellent move here.",
+                "One move is much stronger than the others. Can you find it?",
+                "Look carefully - a strong move is hiding in this position.",
+                "Nice position! There's a move here I'd really hate.",
+                "Think it over: one move here is far better than the rest.",
+            ]),
+            Lang::Ru => strings(&[
+                "Здесь есть очень сильный ход. Попробуй его найти!",
+                "Не спеши: тут есть отличный ход.",
+                "Один ход здесь намного сильнее остальных. Найдёшь?",
+                "Посмотри внимательно — в позиции спрятан сильный ход.",
+                "Хорошая позиция! Здесь есть ход, который мне очень не понравится.",
+                "Подумай как следует: один ход тут гораздо лучше других.",
+            ]),
+        }
     }
 
-    pub fn tip_castle(self) -> &'static str {
-        self.t(
-            "Tip: try castling soon to keep your king safe.",
-            "Совет: сделай рокировку поскорее, чтобы король был в безопасности.",
-        )
+    pub fn tip_castle(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Tip: try castling soon to keep your king safe.",
+                "Tip: your king is still in the middle - time to castle.",
+                "Tip: castle early and your king will thank you.",
+                "Tip: a king in the center is easy to attack. Castling helps.",
+                "Tip: don't forget to castle!",
+            ]),
+            Lang::Ru => strings(&[
+                "Совет: сделай рокировку поскорее, чтобы король был в безопасности.",
+                "Совет: король всё ещё в центре — пора делать рокировку.",
+                "Совет: рокировка пораньше — и король тебе спасибо скажет.",
+                "Совет: короля в центре легко атаковать. Рокировка поможет.",
+                "Совет: не забудь про рокировку!",
+            ]),
+        }
     }
 
-    pub fn tip_develop(self) -> &'static str {
-        self.t(
-            "Tip: bring out your knights and bishops - they want to join the game!",
-            "Совет: выводи коней и слонов — они тоже хотят играть!",
-        )
+    pub fn tip_develop(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Tip: bring out your knights and bishops - they want to join the game!",
+                "Tip: pieces that stay at home don't help. Develop them!",
+                "Tip: in the opening, bring out every piece once before moving one twice.",
+                "Tip: knights and bishops first, the queen later.",
+                "Tip: your pieces are still asleep. Wake them up!",
+            ]),
+            Lang::Ru => strings(&[
+                "Совет: выводи коней и слонов — они тоже хотят играть!",
+                "Совет: фигуры, которые стоят дома, не помогают. Выводи их!",
+                "Совет: в начале партии старайся не ходить одной фигурой дважды.",
+                "Совет: сначала кони и слоны, ферзь — потом.",
+                "Совет: твои фигуры ещё спят. Разбуди их!",
+            ]),
+        }
     }
 
-    pub fn tip_center(self) -> &'static str {
-        self.t(
-            "Tip: try to control the center of the board with your pawns and pieces.",
-            "Совет: старайся занять центр доски пешками и фигурами.",
-        )
+    pub fn tip_center(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Tip: try to control the center of the board with your pawns and pieces.",
+                "Tip: the squares in the middle are the most valuable. Take them!",
+                "Tip: pawns on e4 and d4 give your pieces room.",
+                "Tip: whoever holds the center usually has the better game.",
+                "Tip: start with the center - pawns and pieces aimed at the middle.",
+            ]),
+            Lang::Ru => strings(&[
+                "Совет: старайся занять центр доски пешками и фигурами.",
+                "Совет: клетки в центре — самые ценные. Занимай их!",
+                "Совет: пешки на e4 и d4 дают простор твоим фигурам.",
+                "Совет: кто держит центр, тот обычно играет лучше.",
+                "Совет: начинай с центра — пешки и фигуры смотрят в середину доски.",
+            ]),
+        }
     }
 
     // ---- user interface --------------------------------------------------
@@ -496,42 +1016,93 @@ impl Lang {
         )
     }
 
-    pub fn new_game(self, human: Color, level: u8) -> String {
+    pub fn new_game(self, human: Color, level: u8) -> Vec<String> {
         let desc = self.level_description(level);
         // On a TV the game is played with the remote, not a mouse.
         let tv = cfg!(target_os = "android");
         match self {
-            Lang::En => format!(
-                "New game! You play {}, I'm at level {level} ({desc}). {} Stuck? Press Hint.",
-                human.name(),
-                if tv { "Pick a piece with the arrow buttons and press OK." } else { "Click or drag a piece to move." }
-            ),
-            Lang::Ru => format!(
-                "Новая партия! Ты играешь {}, я на уровне {level} ({desc}). {} Не знаешь, как сходить? Нажми «Подсказка».",
-                if human == Color::White { "белыми" } else { "чёрными" },
-                if tv { "Выбери фигуру стрелками на пульте и нажми OK." } else { "Нажми на фигуру или перетащи её." }
-            ),
+            Lang::En => {
+                let side = human.name();
+                let how = if tv { "Pick a piece with the arrow buttons and press OK." } else { "Click or drag a piece to move." };
+                vec![
+                    format!("New game! You play {side}, I'm at level {level} ({desc}). {how} Stuck? Press Hint."),
+                    format!("Let's play! You have {side}, my level is {level} ({desc}). {how} Need help? There's Hint."),
+                    format!("A new game: you're {side}, I'm level {level} ({desc}). {how} Good luck!"),
+                    format!("Pieces are set! You play {side}, I play at level {level} ({desc}). {how}"),
+                ]
+            }
+            Lang::Ru => {
+                let side = if human == Color::White { "белыми" } else { "чёрными" };
+                let how = if tv { "Выбери фигуру стрелками на пульте и нажми OK." } else { "Нажми на фигуру или перетащи её." };
+                vec![
+                    format!("Новая партия! Ты играешь {side}, я на уровне {level} ({desc}). {how} Не знаешь, как сходить? Нажми «Подсказка»."),
+                    format!("Давай сыграем! Ты играешь {side}, мой уровень — {level} ({desc}). {how} Если трудно, есть «Подсказка»."),
+                    format!("Начинаем! У тебя {}, я играю на уровне {level} ({desc}). {how} Удачи!", if human == Color::White { "белые" } else { "чёрные" }),
+                    format!("Фигуры расставлены! Ты играешь {side}, я — на уровне {level} ({desc}). {how}"),
+                ]
+            }
         }
     }
 
-    pub fn move_taken_back(self) -> &'static str {
-        self.t("Move taken back. Have another look!", "Ход отменён. Посмотри ещё раз!")
-    }
-
-    pub fn hint_piece(self, kind: Kind, square: &str) -> String {
+    pub fn move_taken_back(self) -> Vec<String> {
         match self {
-            Lang::En => format!("Hint: look at your {} on {square}. (Press Hint again to see the move.)", kind.name()),
-            Lang::Ru => format!(
-                "Подсказка: посмотри на {} на {square}. (Нажми «Подсказка» ещё раз, чтобы увидеть ход.)",
-                ru_acc("сво", kind)
-            ),
+            Lang::En => strings(&[
+                "Move taken back. Have another look!",
+                "OK, let's try that again.",
+                "Taken back. Take your time this time.",
+                "Back we go. What else could you play?",
+                "Move undone. Look for a better one!",
+                "A second try - look carefully.",
+            ]),
+            Lang::Ru => strings(&[
+                "Ход отменён. Посмотри ещё раз!",
+                "Хорошо, давай попробуем ещё раз.",
+                "Вернули ход. Теперь не спеши.",
+                "Назад! Что ещё можно сыграть?",
+                "Ход отменён. Поищи ход получше!",
+                "Вторая попытка — смотри внимательно.",
+            ]),
         }
     }
 
-    pub fn hint_move(self, san: &str) -> String {
+    pub fn hint_piece(self, kind: Kind, square: &str) -> Vec<String> {
         match self {
-            Lang::En => format!("Hint: try {san}."),
-            Lang::Ru => format!("Подсказка: попробуй {san}."),
+            Lang::En => {
+                let k = kind.name();
+                vec![
+                    format!("Hint: look at your {k} on {square}. (Press Hint again to see the move.)"),
+                    format!("Hint: your {k} on {square} has a good move. (Hint again shows it.)"),
+                    format!("Hint: think about your {k} on {square}. (Press Hint again for the move.)"),
+                    format!("Hint: what can your {k} on {square} do? (Hint again to see.)"),
+                    format!("Hint: the move is with your {k} on {square}. (Press Hint again to see it.)"),
+                ]
+            }
+            Lang::Ru => vec![
+                format!("Подсказка: посмотри на {} на {square}. (Нажми «Подсказка» ещё раз, чтобы увидеть ход.)", own_acc(kind)),
+                format!("Подсказка: у {} {} на {square} есть хороший ход. (Ещё раз «Подсказка» — и я его покажу.)", pg(kind, "твоего", "твоей"), ru_gen(kind)),
+                format!("Подсказка: подумай про {} на {square}. (Нажми «Подсказка» ещё раз, чтобы увидеть ход.)", own_acc(kind)),
+                format!("Подсказка: что может сделать {} на {square}? (Ещё раз «Подсказка» — покажу.)", your(kind)),
+                format!("Подсказка: ходить стоит {} на {square}. (Нажми «Подсказка» ещё раз, чтобы увидеть ход.)", ru_ins(kind)),
+            ],
+        }
+    }
+
+    pub fn hint_move(self, san: &str) -> Vec<String> {
+        match self {
+            Lang::En => vec![
+                format!("Hint: try {san}."),
+                format!("Hint: {san} is a good move."),
+                format!("Hint: I'd play {san}."),
+                format!("Hint: how about {san}?"),
+                format!("Hint: look at {san}."),
+            ],
+            Lang::Ru => vec![
+                format!("Подсказка: попробуй {san}."),
+                format!("Подсказка: хороший ход — {san}."),
+                format!("Подсказка: мой совет — {san}."),
+                format!("Подсказка: как насчёт {san}?"),
+                format!("Подсказка: присмотрись к ходу {san}."),
+            ],
         }
     }
 
@@ -567,26 +1138,386 @@ impl Lang {
         }
     }
 
-    pub fn you_won(self) -> &'static str {
-        self.t(
-            "Checkmate! You won - congratulations! Try a higher level next time?",
-            "Мат! Победа за тобой — поздравляю! Может, попробуешь уровень повыше?",
-        )
-    }
-
-    pub fn i_won(self) -> &'static str {
-        self.t(
-            "Checkmate. I won this time - but you can press Undo, or try a lower level. Want a rematch?",
-            "Мат. В этот раз победа за мной — но можно нажать «Ход назад» или выбрать уровень пониже. Сыграем ещё?",
-        )
-    }
-
-    pub fn draw(self, outcome: Outcome) -> String {
+    pub fn you_won(self) -> Vec<String> {
         match self {
-            Lang::En => format!("{}. Well played!", self.outcome(outcome)),
-            Lang::Ru => format!("{}. Хорошая игра!", self.outcome(outcome)),
+            Lang::En => strings(&[
+                "Checkmate! You won - congratulations! Try a higher level next time?",
+                "Checkmate! A brilliant win. Ready for a stronger opponent?",
+                "You won! My king has nowhere to go. Well played!",
+                "Checkmate! Victory is yours - bravo!",
+                "That's mate! You beat me fair and square.",
+            ]),
+            Lang::Ru => strings(&[
+                "Мат! Победа за тобой — поздравляю! Может, попробуешь уровень повыше?",
+                "Мат! Блестящая победа. Может, сразимся на уровне посложнее?",
+                "Победа твоя! Моему королю некуда деться. Отлично сыграно!",
+                "Мат! Победа за тобой — браво!",
+                "Это мат! Честная и красивая победа.",
+            ]),
         }
     }
+
+    pub fn i_won(self) -> Vec<String> {
+        match self {
+            Lang::En => strings(&[
+                "Checkmate. I won this time - but you can press Undo, or try a lower level. Want a rematch?",
+                "Checkmate - this one's mine. Shall we play again?",
+                "I won this game. Undo lets you try that last part again!",
+                "Mate. Don't be sad - every game teaches something. Rematch?",
+                "Checkmate. Next time it'll be your turn to win!",
+            ]),
+            Lang::Ru => strings(&[
+                "Мат. В этот раз победа за мной — но можно нажать «Ход назад» или выбрать уровень пониже. Сыграем ещё?",
+                "Мат — эта партия моя. Сыграем ещё раз?",
+                "Победа за мной. «Ход назад» поможет переиграть конец партии!",
+                "Мат. Не грусти — каждая партия чему-то учит. Реванш?",
+                "Мат. В следующий раз победа будет твоей!",
+            ]),
+        }
+    }
+
+    pub fn draw(self, outcome: Outcome) -> Vec<String> {
+        let what = self.outcome(outcome);
+        match self {
+            Lang::En => vec![
+                format!("{what}. Well played!"),
+                format!("{what}. A fair result!"),
+                format!("{what}. Nobody lost - good game!"),
+                format!("{what}. A hard-fought game!"),
+            ],
+            Lang::Ru => vec![
+                format!("{what}. Хорошая игра!"),
+                format!("{what}. Справедливый результат!"),
+                format!("{what}. Никто не проиграл — хорошая партия!"),
+                format!("{what}. Упорная была борьба!"),
+            ],
+        }
+    }
+}
+
+/// Genitive with "твоего/твоей": "твоего коня" / "твоей ладьи" (only the noun here).
+fn ru_gen(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pawn => "пешки",
+        Kind::Knight => "коня",
+        Kind::Bishop => "слона",
+        Kind::Rook => "ладьи",
+        Kind::Queen => "ферзя",
+        Kind::King => "короля",
+    }
+}
+
+/// Instrumental: "конём", "ладьёй".
+fn ru_ins(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pawn => "пешкой",
+        Kind::Knight => "конём",
+        Kind::Bishop => "слоном",
+        Kind::Rook => "ладьёй",
+        Kind::Queen => "ферзём",
+        Kind::King => "королём",
+    }
+}
+
+fn en_reason(reason: &Reason, realized: bool) -> Vec<String> {
+    match reason {
+        Reason::AllowsMate(n) => {
+            let m = en_in(*n);
+            if realized {
+                vec![
+                    format!("Now I have a checkmate {m}!"),
+                    format!("Careful: now I can mate {m}, and I will!"),
+                    format!("This move opened the way to mate {m} - and I'll take it."),
+                    format!("Now your king is in danger: I have mate {m}."),
+                ]
+            } else {
+                vec![
+                    format!("This move gave me a mate {m} - lucky for you I missed it!"),
+                    format!("I could have checkmated you {m}, but I missed it."),
+                    format!("This move allowed a mate {m}. You got lucky!"),
+                    format!("I had a mate {m} here, but I let it slip."),
+                ]
+            }
+        }
+        Reason::Hangs { kind, sq, attacker, how, defended } => {
+            let (k, s) = (kind.name(), square_name(*sq));
+            if *defended {
+                return match (attacker, realized) {
+                    (Some(a), true) => {
+                        let a = a.name();
+                        vec![
+                            format!("My {a} takes your {k} on {s} - and a {a} is worth less than a {k}."),
+                            format!("Giving up my {a} for your {k} on {s} is a good deal for me - so I do it."),
+                            format!("My {a} attacks your {k} on {s}, and I'll trade with profit."),
+                        ]
+                    }
+                    (Some(a), false) => {
+                        let a = a.name();
+                        vec![
+                            format!("My {a} could have taken your {k} on {s} - and a {a} is worth less than a {k}."),
+                            format!("Trading my {a} for your {k} on {s} would have been a good deal for me."),
+                            format!("Your {k} on {s} could be hit by my {a}, a cheaper piece - a bad trade for you."),
+                        ]
+                    }
+                    (None, true) => vec![format!("A cheaper piece of mine takes your {k} on {s}.")],
+                    (None, false) => vec![
+                        format!("A cheaper piece of mine could have taken your {k} on {s}."),
+                        format!("Your {k} on {s} could be won by a cheaper piece of mine."),
+                    ],
+                };
+            }
+            let causes = match how {
+                Hang::Moved => vec![
+                    format!("Your {k} on {s} has no protection"),
+                    format!("Your {k} on {s} is left without protection"),
+                    format!("Nobody protects your {k} on {s}"),
+                    format!("Your {k} on {s} stands alone"),
+                ],
+                Hang::Left => vec![
+                    format!("Your {k} on {s} is still under attack"),
+                    format!("Your {k} on {s} was left under attack"),
+                    format!("Your {k} on {s} needed rescuing"),
+                ],
+                Hang::Exposed => vec![
+                    format!("Now your {k} on {s} has no protection"),
+                    format!("This move left your {k} on {s} unprotected"),
+                    format!("After this move nobody guards your {k} on {s}"),
+                ],
+            };
+            let results: &[&str] = if realized {
+                &[", and I'm taking advantage.", " - I'm taking it!", ", so I take it.", ", and I grab it."]
+            } else {
+                &[" - I could have taken it.", ", and I could have grabbed it.", " - lucky for you I didn't take it!", " - I nearly took it."]
+            };
+            combine(&causes, results)
+        }
+        Reason::Fork { by, targets: [a, b] } => {
+            let (a, b) = (a.name(), b.name());
+            match (by, realized) {
+                (Some((k, _)), true) => {
+                    let k = k.name();
+                    vec![
+                        format!("This lets my {k} attack your {a} and your {b} at once - watch!"),
+                        format!("Here comes a fork: my {k} will hit both your {a} and your {b}."),
+                        format!("Now I can attack your {a} and your {b} at the same time - and I will."),
+                    ]
+                }
+                (Some((k, reply)), false) => {
+                    let k = k.name();
+                    vec![
+                        format!("My {k} could have attacked your {a} and your {b} at once with {reply}."),
+                        format!("I could have played {reply} and attacked your {a} and your {b} together."),
+                        format!("I had {reply} - a fork on your {a} and your {b}."),
+                    ]
+                }
+                (None, true) => vec![format!("Now I have a move that attacks your {a} and your {b} at once - watch!")],
+                (None, false) => vec![
+                    format!("I had a move attacking your {a} and your {b} at once."),
+                    format!("I could have attacked your {a} and your {b} together."),
+                ],
+            }
+        }
+        Reason::MissedCapture { kind, sq } => {
+            let s = square_name(*sq);
+            match kind {
+                Some(k) => {
+                    let k = k.name();
+                    vec![
+                        format!("You could have taken my {k} on {s}."),
+                        format!("My {k} on {s} was there for the taking."),
+                        format!("My {k} on {s} could have been captured."),
+                        format!("There was my {k} on {s} - you could have taken it."),
+                        format!("There was a chance to take my {k} on {s}."),
+                    ]
+                }
+                None => vec![
+                    format!("You could have taken my piece on {s}."),
+                    format!("My piece on {s} could have been captured."),
+                    format!("There was a chance to take my piece on {s}."),
+                ],
+            }
+        }
+        Reason::Threat { reply } => match (reply, realized) {
+            (_, true) => strings(&[
+                "That gives me a strong reply - watch!",
+                "Now I have a strong move, and I'll play it.",
+                "This move lets me answer well.",
+                "Now my reply will be unpleasant for you.",
+            ]),
+            (Some(r), false) => vec![
+                format!("I had a strong reply: {r}."),
+                format!("I could have answered {r}, and you'd be in trouble."),
+                format!("{r} would have been unpleasant for you - lucky I didn't play it."),
+                format!("After this move I had a strong move, {r}."),
+            ],
+            (None, false) => strings(&["I had a strong reply.", "I could have answered very unpleasantly."]),
+        },
+    }
+}
+
+fn ru_reason(reason: &Reason, realized: bool, me: Gender) -> Vec<String> {
+    let could = me.of("мог", "могла");
+    match reason {
+        Reason::AllowsMate(n) => {
+            let m = ru_in(*n);
+            if realized {
+                vec![
+                    format!("Теперь у меня есть мат {m}!"),
+                    format!("Осторожно: теперь я могу поставить мат {m}, и я это сделаю!"),
+                    format!("Этот ход открыл дорогу к мату {m} — и я ею воспользуюсь."),
+                    format!("Теперь твой король в опасности: у меня мат {m}."),
+                ]
+            } else {
+                let missed = me.of("пропустил", "пропустила");
+                vec![
+                    format!("После этого хода у меня был мат {m} — повезло, что я его не {}!", me.of("заметил", "заметила")),
+                    format!("Я {could} бы поставить тебе мат {m}, но {missed} его."),
+                    format!("Этот ход давал мне мат {m}. Тебе повезло!"),
+                    format!("Тут у меня появился мат {m}, но я его {}.", me.of("упустил", "упустила")),
+                ]
+            }
+        }
+        Reason::Hangs { kind, sq, attacker, how, defended } => {
+            let (k, s) = (*kind, square_name(*sq));
+            if *defended {
+                return match (attacker, realized) {
+                    (Some(a), true) => vec![
+                        format!("{} забирает {} на {s} — а {} стоит меньше, чем {}.", cap(&my(*a)), your_acc(k), nom(*a), nom(k)),
+                        format!("Мне выгодно отдать {} за {} на {s} — так и сделаю.", acc(*a), your_acc(k)),
+                        format!("{} нападает на {} на {s}, и размен будет в мою пользу.", cap(&my(*a)), your_acc(k)),
+                    ],
+                    (Some(a), false) => vec![
+                        format!(
+                            "{} {} бы забрать {} на {s} — а {} стоит меньше, чем {}.",
+                            cap(&my(*a)),
+                            pg(*a, "мог", "могла"),
+                            your_acc(k),
+                            nom(*a),
+                            nom(k)
+                        ),
+                        format!("Мне было бы выгодно отдать {} за {} на {s}.", acc(*a), your_acc(k)),
+                        format!("{} на {s} под ударом более дешёвой фигуры — размен был бы в мою пользу.", cap(&your(k))),
+                    ],
+                    (None, true) => vec![format!("{} на {s} забирает моя фигура подешевле.", cap(&your_acc(k)))],
+                    (None, false) => vec![
+                        format!("{} на {s} могла бы забрать моя фигура подешевле.", cap(&your_acc(k))),
+                        format!("Моя фигура подешевле могла бы забрать {} на {s}.", your_acc(k)),
+                    ],
+                };
+            }
+            let left = pg(k, "остался", "осталась");
+            let causes = match how {
+                Hang::Moved => vec![
+                    format!("{} на {s} без защиты", cap(&your(k))),
+                    format!("{} на {s} {left} без защиты", cap(&your(k))),
+                    format!("Никто не защищает {} на {s}", your_acc(k)),
+                    format!("{} на {s} некому защитить", cap(&your_acc(k))),
+                ],
+                Hang::Left => vec![
+                    format!("{} на {s} всё ещё под ударом", cap(&your(k))),
+                    format!("{} на {s} так и {left} под ударом", cap(&your(k))),
+                    format!("{} на {s} нужно было спасать", cap(&your_acc(k))),
+                ],
+                Hang::Exposed => vec![
+                    format!("Теперь {} на {s} без защиты", your(k)),
+                    format!("Этот ход оставил {} на {s} без защиты", your_acc(k)),
+                    format!("После этого хода {} на {s} некому защитить", your_acc(k)),
+                ],
+            };
+            let it = it(k);
+            let results: Vec<String> = if realized {
+                vec![
+                    ", и я этим пользуюсь.".into(),
+                    " — забираю!".into(),
+                    format!(", и я {it} беру."),
+                    format!(", так что я {it} забираю."),
+                ]
+            } else {
+                vec![
+                    format!(" — я {could} бы {it} забрать."),
+                    format!(", и я {could} бы {it} взять."),
+                    format!(" — повезло, что я {it} не {}!", me.of("забрал", "забрала")),
+                    format!(" — я чуть не {} {it}.", me.of("забрал", "забрала")),
+                ]
+            };
+            combine(&causes, &results.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+        Reason::Fork { by, targets: [a, b] } => {
+            let (a, b) = (your_acc(*a), your_acc(*b));
+            match (by, realized) {
+                (Some((k, _)), true) => vec![
+                    format!("Этот ход позволяет {} напасть сразу на {a} и {b} — смотри!", ru_dat_my(*k)),
+                    format!("Сейчас будет вилка: {} нападёт и на {a}, и на {b}.", my(*k)),
+                    format!("Теперь я могу атаковать сразу {a} и {b} — так и сделаю."),
+                ],
+                (Some((k, reply)), false) => {
+                    let reply = Lang::Ru.san(reply);
+                    vec![
+                        format!("{} {} бы напасть сразу на {a} и {b} ходом {reply}.", cap(&my(*k)), pg(*k, "мог", "могла")),
+                        format!("Я {could} бы сыграть {reply} и напасть сразу на {a} и {b}."),
+                        format!("У меня был ход {reply} — вилка на {a} и {b}."),
+                    ]
+                }
+                (None, true) => vec![format!("Теперь у меня есть ход, который нападает сразу на {a} и {b} — смотри!")],
+                (None, false) => vec![
+                    format!("У меня был ход, который нападал сразу на {a} и {b}."),
+                    format!("Я {could} бы напасть сразу на {a} и {b}."),
+                ],
+            }
+        }
+        Reason::MissedCapture { kind, sq } => {
+            let s = square_name(*sq);
+            match kind {
+                Some(k) => vec![
+                    format!("Можно было забрать {} на {s}.", my_acc(*k)),
+                    format!("{} на {s} так и {} в плен.", cap(&my(*k)), pg(*k, "просился", "просилась")),
+                    format!("{} на {s} можно было взять.", cap(&my_acc(*k))),
+                    format!("На {s} {} {} — {} можно было забрать.", pg(*k, "стоял", "стояла"), my(*k), it(*k)),
+                    format!("Была возможность забрать {} на {s}.", my_acc(*k)),
+                ],
+                None => vec![
+                    format!("Можно было забрать мою фигуру на {s}."),
+                    format!("Мою фигуру на {s} можно было взять."),
+                    format!("Была возможность забрать мою фигуру на {s}."),
+                ],
+            }
+        }
+        Reason::Threat { reply } => match (reply, realized) {
+            (_, true) => strings(&[
+                "Это дало мне сильный ответ — смотри!",
+                "Теперь у меня есть сильный ход, и я его сделаю.",
+                "Этот ход позволяет мне хорошо ответить.",
+                "Теперь мой ответ будет для тебя неприятным.",
+            ]),
+            (Some(r), false) => {
+                let r = Lang::Ru.san(r);
+                vec![
+                    format!("У меня был сильный ответ: {r}."),
+                    format!("Я {could} бы ответить {r}, и тебе стало бы трудно."),
+                    format!("Ход {r} был бы для тебя неприятен — повезло, что я его не {}.", me.of("сыграл", "сыграла")),
+                    format!("После этого хода у меня появился сильный ход {r}."),
+                ]
+            }
+            (None, false) => vec!["У меня был сильный ответ.".into(), format!("Я {could} бы ответить очень неприятно.")],
+        },
+    }
+}
+
+/// Dative: "моему коню" / "моей ладье".
+fn ru_dat_my(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pawn => "моей пешке",
+        Kind::Knight => "моему коню",
+        Kind::Bishop => "моему слону",
+        Kind::Rook => "моей ладье",
+        Kind::Queen => "моему ферзю",
+        Kind::King => "моему королю",
+    }
+}
+
+/// Every cause followed by every result: "X has no protection" + " - I take it!".
+fn combine(causes: &[String], results: &[&str]) -> Vec<String> {
+    causes.iter().flat_map(|c| results.iter().map(move |r| format!("{c}{r}"))).collect()
 }
 
 #[cfg(test)]
@@ -605,24 +1536,37 @@ mod tests {
 
     #[test]
     fn russian_grammar() {
-        assert_eq!(Lang::Ru.won_piece(Kind::Rook), "Отлично, ты забираешь мою ладью!");
-        assert_eq!(Lang::Ru.i_take(Kind::Knight, "c3", "Сxc3"), "Я беру твоего коня на c3 (Сxc3).");
-        assert_eq!(Lang::Ru.under_attack(Kind::Queen, "d4"), "Осторожно: твой ферзь на d4 под ударом!");
-        let hangs = |kind, how, defended| Reason::Hangs { kind, sq: 28, attacker: Some(Kind::Pawn), how, defended };
-        assert_eq!(Lang::Ru.reason(&hangs(Kind::Rook, Hang::Moved, false)), "Твоя ладья на e4 без защиты — моя пешка может её забрать.");
-        assert_eq!(Lang::Ru.reason(&hangs(Kind::Knight, Hang::Exposed, false)), "Теперь твой конь на e4 без защиты — моя пешка может его забрать.");
-        assert_eq!(
-            Lang::Ru.reason(&hangs(Kind::Queen, Hang::Moved, true)),
-            "Моя пешка может забрать твоего ферзя на e4, а пешка стоит меньше, чем ферзь."
-        );
+        assert!(Lang::Ru.won_piece(Kind::Rook).contains(&"Отлично, ты забираешь мою ладью!".to_owned()));
+        assert!(Lang::Ru.won_piece(Kind::Rook).contains(&"Моя ладья пропала...".to_owned()));
+        assert!(Lang::Ru.i_take(Kind::Knight, "c3", "Сxc3").contains(&"Я беру твоего коня на c3 (Сxc3).".to_owned()));
+        assert!(Lang::Ru.under_attack(Kind::Queen, "d4").contains(&"Осторожно: твой ферзь на d4 под ударом!".to_owned()));
+        assert_eq!(Lang::Ru.mate_in(2)[0], "Ты можешь поставить мне мат в 2 хода! Найдёшь?");
+        assert_eq!(Lang::Ru.mate_in(5)[0], "Ты можешь поставить мне мат в 5 ходов! Найдёшь?");
+    }
+
+    #[test]
+    fn reasons_follow_what_the_computer_does() {
+        let hangs = Reason::Hangs { kind: Kind::Rook, sq: 28, attacker: Some(Kind::Pawn), how: Hang::Moved, defended: false };
+        let done = Lang::Ru.reason(&hangs, true, Gender::Female);
+        assert!(done.contains(&"Твоя ладья на e4 без защиты — забираю!".to_owned()), "{done:?}");
+        let could = Lang::Ru.reason(&hangs, false, Gender::Female);
+        assert!(could.contains(&"Твоя ладья на e4 осталась без защиты — я могла бы её забрать.".to_owned()), "{could:?}");
+        let could = Lang::Ru.reason(&hangs, false, Gender::Male);
+        assert!(could.contains(&"Никто не защищает твою ладью на e4 — я мог бы её забрать.".to_owned()), "{could:?}");
+        assert_eq!(could.len(), 16);
+
+        let cheaper = Reason::Hangs { kind: Kind::Queen, sq: 28, attacker: Some(Kind::Knight), how: Hang::Moved, defended: true };
+        assert!(Lang::Ru.reason(&cheaper, false, Gender::Male)[0].starts_with("Мой конь мог бы забрать твоего ферзя на e4"));
         let fork = Reason::Fork { by: Some((Kind::Knight, "Nc7+".into())), targets: [Kind::King, Kind::Rook] };
-        assert_eq!(Lang::Ru.reason(&fork), "Теперь мой конь может напасть сразу на твоего короля и твою ладью ходом Кc7+.");
-        let hidden = Reason::Hangs { kind: Kind::Queen, sq: 28, attacker: None, how: Hang::Left, defended: true };
-        assert_eq!(Lang::Ru.reason(&hidden), "Твоего ферзя на e4 всё ещё может забрать моя фигура подешевле.");
-        let hidden = Reason::Hangs { kind: Kind::Rook, sq: 28, attacker: None, how: Hang::Moved, defended: false };
-        assert_eq!(Lang::Ru.reason(&hidden), "Твоя ладья на e4 без защиты — моя фигура может её забрать.");
-        assert_eq!(Lang::Ru.reason(&Reason::AllowsMate(2)), "Теперь я могу поставить тебе мат в 2 хода!");
-        assert_eq!(Lang::Ru.mate_in(2), "Ты можешь поставить мне мат в 2 хода! Найдёшь?");
-        assert_eq!(Lang::Ru.mate_in(5), "Ты можешь поставить мне мат в 5 ходов! Найдёшь?");
+        assert!(Lang::Ru.reason(&fork, false, Gender::Female).contains(&"Я могла бы сыграть Кc7+ и напасть сразу на твоего короля и твою ладью.".to_owned()));
+    }
+
+    #[test]
+    fn every_message_has_variants() {
+        for lang in [Lang::En, Lang::Ru] {
+            for list in [lang.good(), lang.excellent(Gender::Male), lang.mistake(), lang.blunder(), lang.ok_lead(), lang.i_play("e4")] {
+                assert!(list.len() >= 10, "{lang:?}: {list:?}");
+            }
+        }
     }
 }
