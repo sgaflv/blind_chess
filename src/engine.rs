@@ -6,8 +6,121 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const INF: i32 = 1_000_000;
-const MATE: i32 = 100_000;
+pub const MATE: i32 = 100_000;
 const MAX_PLY: usize = 128;
+
+pub const MIN_LEVEL: u8 = 1;
+pub const MAX_LEVEL: u8 = 10;
+
+/// Returns the number of moves to mate (positive: side to move mates) if
+/// `score` is a mate score.
+pub fn mate_in(score: i32) -> Option<i32> {
+    if score >= MATE - MAX_PLY as i32 {
+        Some((MATE - score + 1) / 2)
+    } else if score <= -(MATE - MAX_PLY as i32) {
+        Some(-((MATE + score) / 2))
+    } else {
+        None
+    }
+}
+
+/// Small xorshift RNG so the engine does not need extra dependencies.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed | 1)
+    }
+
+    pub fn from_time() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x2545_F491_4F6C_DD1D, |d| d.as_nanos() as u64);
+        Rng::new(nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Uniform in [0, 1).
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n.max(1) as u64) as usize
+    }
+}
+
+/// Picks a move at a difficulty level from 1 (almost random) to 10 (full strength).
+///
+/// Levels below 10 score every move with a shallow search and then choose
+/// randomly, preferring better moves; the `temperature` (in centipawns)
+/// controls how strongly. Higher temperature = more random = weaker.
+pub fn choose_move(pos: &Position, history: &[u64], level: u8, rng: &mut Rng, stop: &AtomicBool) -> Option<Move> {
+    let level = level.clamp(MIN_LEVEL, MAX_LEVEL);
+    if level == MAX_LEVEL {
+        let limits = Limits { max_depth: 64, max_time: Duration::from_millis(2000) };
+        return best_move(pos, history, limits, stop);
+    }
+    // (search depth, temperature) for levels 1..=9.
+    const LEVELS: [(i32, f64); 9] =
+        [(1, 600.0), (1, 300.0), (2, 200.0), (2, 120.0), (3, 80.0), (3, 50.0), (4, 30.0), (4, 12.0), (5, 0.0)];
+    let (depth, temperature) = LEVELS[level as usize - 1];
+    let scored = analyze(pos, history, depth, Duration::from_millis(1500), stop);
+    let &(best_move, best_score) = scored.first()?;
+    if temperature == 0.0 {
+        return Some(best_move);
+    }
+    // Clamp so that weak levels do not always spot mates or big wins.
+    let clamp = |s: i32| s.clamp(-1500, 1500) as f64;
+    let weights: Vec<f64> = scored.iter().map(|&(_, s)| ((clamp(s) - clamp(best_score)) / temperature).exp()).collect();
+    let mut pick = rng.next_f64() * weights.iter().sum::<f64>();
+    for (&(m, _), w) in scored.iter().zip(&weights) {
+        if pick < *w {
+            return Some(m);
+        }
+        pick -= w;
+    }
+    Some(best_move)
+}
+
+/// Scores every legal move (from the mover's point of view) with full-window
+/// searches, deepening until `max_depth` or until time runs out. Best first.
+pub fn analyze(pos: &Position, history: &[u64], max_depth: i32, max_time: Duration, stop: &AtomicBool) -> Vec<(Move, i32)> {
+    let mut moves = pos.legal_moves();
+    order_moves(pos, &mut moves, None);
+    let start = Instant::now();
+    let mut s = Searcher::new(history, start + max_time, stop);
+
+    let mut result: Vec<(Move, i32)> =
+        moves.iter().map(|&m| (m, -evaluate(&pos.make_move(m)))).collect();
+    result.sort_by_key(|&(_, sc)| -sc);
+    for depth in 1..=max_depth {
+        let mut scored = Vec::with_capacity(result.len());
+        for &(m, _) in &result {
+            let score = -s.negamax(&pos.make_move(m), depth - 1, 1, -INF, INF);
+            if s.aborted {
+                break;
+            }
+            scored.push((m, score));
+        }
+        if s.aborted {
+            break;
+        }
+        scored.sort_by_key(|&(_, sc)| -sc);
+        result = scored;
+        // The next depth typically costs several times this one.
+        if start.elapsed() * 4 > max_time {
+            break;
+        }
+    }
+    result
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -23,14 +136,7 @@ pub fn best_move(pos: &Position, history: &[u64], limits: Limits, stop: &AtomicB
         return root_moves.first().copied();
     }
     let start = Instant::now();
-    let mut s = Searcher {
-        nodes: 0,
-        deadline: start + limits.max_time,
-        stop,
-        aborted: false,
-        path: history.to_vec(),
-        killers: [[None; 2]; MAX_PLY],
-    };
+    let mut s = Searcher::new(history, start + limits.max_time, stop);
     order_moves(pos, &mut root_moves, None);
 
     let mut best = root_moves[0];
@@ -72,7 +178,11 @@ struct Searcher<'a> {
     killers: [[Option<Move>; 2]; MAX_PLY],
 }
 
-impl Searcher<'_> {
+impl<'a> Searcher<'a> {
+    fn new(history: &[u64], deadline: Instant, stop: &'a AtomicBool) -> Self {
+        Searcher { nodes: 0, deadline, stop, aborted: false, path: history.to_vec(), killers: [[None; 2]; MAX_PLY] }
+    }
+
     fn check_time(&mut self) -> bool {
         self.nodes += 1;
         if self.nodes % 2048 == 0 && (Instant::now() >= self.deadline || self.stop.load(Ordering::Relaxed)) {

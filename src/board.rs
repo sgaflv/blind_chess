@@ -54,6 +54,17 @@ impl Kind {
             Kind::King => 'K',
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Pawn => "pawn",
+            Kind::Knight => "knight",
+            Kind::Bishop => "bishop",
+            Kind::Rook => "rook",
+            Kind::Queen => "queen",
+            Kind::King => "king",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -240,6 +251,101 @@ impl Position {
             }
         }
         false
+    }
+
+    /// Squares of all pieces of color `by` that attack square `s`.
+    pub fn attackers(&self, s: Square, by: Color) -> Vec<Square> {
+        let (f, r) = (file_of(s), rank_of(s));
+        let mut out = Vec::new();
+        let mut add_if = |file: i32, rank: i32, kinds: &[Kind]| {
+            if let Some(t) = square(file, rank)
+                && self.board[t].is_some_and(|p| p.color == by && kinds.contains(&p.kind))
+            {
+                out.push(t);
+            }
+        };
+        let back = -by.forward();
+        add_if(f - 1, r + back, &[Kind::Pawn]);
+        add_if(f + 1, r + back, &[Kind::Pawn]);
+        for (df, dr) in KNIGHT_STEPS {
+            add_if(f + df, r + dr, &[Kind::Knight]);
+        }
+        for (df, dr) in KING_STEPS {
+            add_if(f + df, r + dr, &[Kind::King]);
+        }
+        for (dirs, slider) in [(BISHOP_DIRS, Kind::Bishop), (ROOK_DIRS, Kind::Rook)] {
+            for (df, dr) in dirs {
+                let (mut x, mut y) = (f + df, r + dr);
+                while let Some(t) = square(x, y) {
+                    if let Some(p) = self.board[t] {
+                        if p.color == by && (p.kind == slider || p.kind == Kind::Queen) {
+                            out.push(t);
+                        }
+                        break;
+                    }
+                    x += df;
+                    y += dr;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn to_fen(&self) -> String {
+        let mut fen = String::new();
+        for rank in (0..8).rev() {
+            let mut empty = 0;
+            for file in 0..8 {
+                match self.board[square(file, rank).unwrap()] {
+                    None => empty += 1,
+                    Some(p) => {
+                        if empty > 0 {
+                            fen.push_str(&empty.to_string());
+                            empty = 0;
+                        }
+                        let c = p.kind.letter();
+                        fen.push(if p.color == Color::White { c } else { c.to_ascii_lowercase() });
+                    }
+                }
+            }
+            if empty > 0 {
+                fen.push_str(&empty.to_string());
+            }
+            if rank > 0 {
+                fen.push('/');
+            }
+        }
+        let mut castling: String = [(WHITE_KINGSIDE, 'K'), (WHITE_QUEENSIDE, 'Q'), (BLACK_KINGSIDE, 'k'), (BLACK_QUEENSIDE, 'q')]
+            .iter()
+            .filter(|(bit, _)| self.castling & bit != 0)
+            .map(|&(_, c)| c)
+            .collect();
+        if castling.is_empty() {
+            castling.push('-');
+        }
+        let side = if self.side == Color::White { 'w' } else { 'b' };
+        let ep = self.ep.map_or("-".to_owned(), square_name);
+        format!("{fen} {side} {castling} {ep} {} {}", self.halfmove, self.fullmove)
+    }
+
+    /// Text diagram from White's side: uppercase = White, '.' = empty.
+    pub fn ascii(&self) -> String {
+        let mut s = String::new();
+        for rank in (0..8).rev() {
+            s.push_str(&format!("{} ", rank + 1));
+            for file in 0..8 {
+                let c = match self.board[square(file, rank).unwrap()] {
+                    None => '.',
+                    Some(p) if p.color == Color::White => p.kind.letter(),
+                    Some(p) => p.kind.letter().to_ascii_lowercase(),
+                };
+                s.push(c);
+                s.push(' ');
+            }
+            s.push('\n');
+        }
+        s.push_str("  a b c d e f g h\n");
+        s
     }
 
     pub fn in_check(&self, color: Color) -> bool {
@@ -603,6 +709,22 @@ mod tests {
     fn perft_promotions() {
         let p = Position::from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1").unwrap();
         assert_eq!(perft(&p, 3), 9_467);
+    }
+
+    #[test]
+    fn fen_round_trip() {
+        for fen in [START_FEN, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"] {
+            assert_eq!(Position::from_fen(fen).unwrap().to_fen(), fen);
+        }
+    }
+
+    #[test]
+    fn attackers_found() {
+        // e4 pawn attacked by d5 pawn and f6 knight, defended by nothing.
+        let p = Position::from_fen("4k3/8/5n2/3p4/4P3/8/8/4K3 w - - 0 1").unwrap();
+        let mut a = p.attackers(parse_square("e4").unwrap(), Color::Black);
+        a.sort();
+        assert_eq!(a, vec![parse_square("d5").unwrap(), parse_square("f6").unwrap()]);
     }
 
     #[test]

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 macroquad = "0.4"
+serde_json = "1"
 
 # The engine is CPU-bound; keep debug builds fast enough to play.
 [profile.dev]
