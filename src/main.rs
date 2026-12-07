@@ -512,6 +512,18 @@ impl App {
             .join(" ")
     }
 
+    /// Exits the game while the window and its OpenGL context still exist.
+    ///
+    /// Letting miniquad close the window crashes on exit with Mesa drivers
+    /// (seen with AMD radeonsi): it destroys the GL context while it is still
+    /// current, then closes the X display, and Mesa's exit-time cleanup later
+    /// touches that context and segfaults.
+    fn quit(&mut self) -> ! {
+        self.cancel_job();
+        self.speaker.shutdown();
+        std::process::exit(0);
+    }
+
     // ---- input -------------------------------------------------------------
 
     fn handle_input(&mut self) {
@@ -807,7 +819,12 @@ async fn main() {
         Err(e) => eprintln!("Could not load the embedded font, using the default one: {e}"),
     }
     let mut app = App::new();
+    // Handle the close button ourselves: see `quit`.
+    prevent_quit();
     loop {
+        if is_quit_requested() {
+            app.quit();
+        }
         app.poll_turn();
         app.handle_input();
         if app.job.is_none() && app.game.pos.side != app.human && app.game.outcome().is_none() {

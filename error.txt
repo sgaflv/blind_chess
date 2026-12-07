@@ -1,0 +1,16 @@
+❯ RUST_BACKTRACE=1 LIBGL_DEBUG=verbose ./target/debug/blind_chess 
+libGL: Can't open configuration file /etc/drirc: No such file or directory.
+libGL: Can't open configuration file /home/muser/.drirc: No such file or directory.
+using driver amdgpu for 4
+libGL: Can't open configuration file /etc/drirc: No such file or directory.
+libGL: Can't open configuration file /home/muser/.drirc: No such file or directory.
+pci id for fd 4: 1002:164e, driver radeonsi
+libGL: Can't open configuration file /etc/drirc: No such file or directory.
+libGL: Can't open configuration file /home/muser/.drirc: No such file or directory.
+libGL: Can't open configuration file /etc/drirc: No such file or directory.
+libGL: Can't open configuration file /home/muser/.drirc: No such file or directory.
+libGL: Can't open configuration file /etc/drirc: No such file or directory.
+libGL: Can't open configuration file /home/muser/.drirc: No such file or directory.
+/usr/share/libdrm/amdgpu.ids version: 1.0.0
+Using DRI3 for screen 0
+Segmentation fault (core dumped)

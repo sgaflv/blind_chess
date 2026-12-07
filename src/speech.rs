@@ -92,6 +92,18 @@ fn find_engine(lang: Lang) -> Option<Engine> {
 enum Cmd {
     Say(Engine, Lang, String),
     Stop,
+    /// Stop, then confirm on the channel (used when the game closes).
+    Quit(Sender<()>),
+}
+
+/// Drops queued lines and cuts the current one short.
+fn silence(queue: &mut VecDeque<(Engine, Lang, String)>, current: &mut Option<(Engine, Child)>) {
+    queue.clear();
+    if let Some((engine, mut child)) = current.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        engine.cancel();
+    }
 }
 
 pub struct Speaker {
@@ -121,13 +133,11 @@ impl Speaker {
                 };
                 match cmd {
                     Some(Cmd::Say(e, l, t)) => queue.push_back((e, l, t)),
-                    Some(Cmd::Stop) => {
-                        queue.clear();
-                        if let Some((engine, mut child)) = current.take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            engine.cancel();
-                        }
+                    Some(Cmd::Stop) => silence(&mut queue, &mut current),
+                    Some(Cmd::Quit(done)) => {
+                        silence(&mut queue, &mut current);
+                        let _ = done.send(());
+                        return;
                     }
                     None => {}
                 }
@@ -166,6 +176,15 @@ impl Speaker {
 
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
+    }
+
+    /// Silences speech for good and waits (briefly) until it has stopped,
+    /// so no voice outlives the game.
+    pub fn shutdown(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.tx.send(Cmd::Quit(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_millis(500));
+        }
     }
 }
 
