@@ -254,7 +254,7 @@ impl App {
             (Action::CycleFog, Rect::new(PANEL_X, y0 + 2.0 * row, PANEL_W, h), l.fog_button(self.fog).to_owned()),
             (Action::Flip, left(3.0), l.flip().to_owned()),
             (Action::ToggleCoach, right(3.0), l.coach_button(self.coach_on).to_owned()),
-            (Action::ToggleVoice, left(4.0), l.voice_button(Some(self.gender).filter(|_| self.voice_on)).to_owned()),
+            (Action::ToggleVoice, left(4.0), l.voice_button(self.voice_on.then_some(self.gender)).to_owned()),
             (Action::Repeat, right(4.0), l.repeat().to_owned()),
             (Action::LevelDown, Rect::new(PANEL_X, y0 + 5.0 * row, 44.0, h), "-".to_owned()),
             (Action::LevelUp, Rect::new(PANEL_X + PANEL_W - 44.0, y0 + 5.0 * row, 44.0, h), "+".to_owned()),
@@ -381,6 +381,11 @@ impl App {
     /// any) and, unless the game is over, pick the computer's reply.
     fn start_turn(&mut self, human_move: Option<(Position, Move)>) {
         let game_over = self.game.outcome().is_some();
+        // The computer's move before the player's: did it capture?
+        let last_capture = match human_move {
+            Some(_) => self.game.moves.len().checked_sub(2).and_then(|i| self.game.capture(i)),
+            None => None,
+        };
         let req = TurnRequest {
             human: self.human,
             level: self.level,
@@ -393,6 +398,7 @@ impl App {
             game_over,
             already_warned: self.last_summary.warned.clone(),
             last_idea: self.last_summary.idea,
+            last_capture,
             seed: self.rng.next_u64(),
             phrases: self.phrases.clone(),
         };

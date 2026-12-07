@@ -1,6 +1,6 @@
 //! Game state: the current position plus history, for undo and draw rules.
 
-use crate::board::{Color, Move, Position};
+use crate::board::{Color, Kind, Move, Position, Square};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
@@ -45,6 +45,12 @@ impl Game {
         self.pos = self.pos.make_move(mv);
         self.hashes.push(self.pos.hash());
         self.moves.push(Played { mv, san });
+    }
+
+    /// The square and piece taken by move number `i`, if it was a capture.
+    pub fn capture(&self, i: usize) -> Option<(Square, Kind)> {
+        let (pos, mv) = (self.positions.get(i)?, self.moves.get(i)?.mv);
+        crate::coach::captured_piece(pos, mv).map(|k| (mv.to, k))
     }
 
     pub fn undo(&mut self) -> bool {

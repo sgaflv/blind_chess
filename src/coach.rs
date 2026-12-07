@@ -63,6 +63,8 @@ pub struct TurnRequest {
     pub already_warned: Vec<Square>,
     /// The advice given about the player's last move (not repeated).
     pub last_idea: Option<Idea>,
+    /// What the computer's last move captured: the square and the piece.
+    pub last_capture: Option<(Square, Kind)>,
     pub seed: u64,
     /// Chooses phrasings; shared with the app, so it remembers what was
     /// said in earlier turns.
@@ -97,7 +99,7 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
     // then says either "and I take it" or "I could have taken it".
     let verdict = req.human_move.map(|(before, mv)| {
         let history_before = &req.history[..req.history.len().saturating_sub(1)];
-        judge_move(&before, mv, history_before, req.fog, &req.already_warned, req.last_idea, &mut rng, stop)
+        judge_move(&before, mv, history_before, &req, &mut rng, stop)
     });
 
     let reply = if req.game_over { None } else { engine::choose_move(&req.pos, &req.history, req.level, &mut rng, stop) };
@@ -129,7 +131,7 @@ pub fn run_turn(req: TurnRequest, stop: &AtomicBool) -> TurnReply {
     TurnReply { reply, comments, summary }
 }
 
-fn captured_piece(pos: &Position, m: Move) -> Option<Kind> {
+pub fn captured_piece(pos: &Position, m: Move) -> Option<Kind> {
     match pos.board[m.to] {
         Some(p) => Some(p.kind),
         None if pos.ep == Some(m.to) && pos.board[m.from].is_some_and(|p| p.kind == Kind::Pawn) => Some(Kind::Pawn),
@@ -214,6 +216,51 @@ pub enum Concern {
     RookPawn,
 }
 
+/// What a capture by the player amounts to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Capture {
+    /// Took `got` and nothing can be taken back.
+    Won(Kind),
+    /// Took `got` back after the computer captured on the same square.
+    TookBack(Kind),
+    /// Gave `gave` for `got`, of about the same value.
+    Exchange { gave: Kind, got: Kind },
+    /// Gave the cheaper `gave` for `got`.
+    GoodTrade { gave: Kind, got: Kind },
+}
+
+/// What the player's capture `mv` amounts to, given what the computer took
+/// on its last move (`last_capture`: square and piece). None when it is not
+/// a capture worth remarking on (pawns, or giving more than taking).
+fn classify_capture(before: &Position, mv: Move, last_capture: Option<(Square, Kind)>) -> Option<Capture> {
+    let got = captured_piece(before, mv)?;
+    let gave = before.board[mv.from]?.kind;
+    let after = before.make_move(mv);
+    let can_take_back = after.legal_moves().iter().any(|m| m.to == mv.to);
+    if let Some((sq, lost)) = last_capture
+        && sq == mv.to
+        && value(got) - value(lost) <= 50
+    {
+        // Even again only if about as much came back as was lost.
+        let even = value(lost) - value(got) <= 50;
+        return (even && got != Kind::Pawn).then_some(Capture::TookBack(got));
+    }
+    if got == Kind::Pawn {
+        return None;
+    }
+    if !can_take_back {
+        return Some(Capture::Won(got));
+    }
+    let gain = value(got) - value(gave);
+    if gain.abs() <= 50 {
+        Some(Capture::Exchange { gave, got })
+    } else if gain > 0 {
+        Some(Capture::GoodTrade { gave, got })
+    } else {
+        None
+    }
+}
+
 /// The coach's verdict on the player's move, before it is put into words.
 struct Verdict {
     quality: &'static str,
@@ -224,9 +271,9 @@ struct Verdict {
     idea: Option<Idea>,
     concern: Option<Concern>,
     missed_mate: bool,
-    /// Something to praise in a good move.
+    /// Something to praise (or explain) in a good move.
     castled: bool,
-    won: Option<Kind>,
+    capture: Option<Capture>,
     promoted: bool,
     /// Whether a plain move is worth a remark at all (decided at random).
     chatty: bool,
@@ -266,23 +313,23 @@ fn explain(
                 } else {
                     Hang::Exposed
                 };
-                let attacker = Some(attacker).filter(|_| visible(reply.from));
+                let attacker = visible(reply.from).then_some(attacker);
                 return Some(Explained { reason: Reason::Hangs { kind: victim, sq, attacker, how, defended }, key });
             }
         }
         if let Some((attacker, targets)) = find_fork(after, reply, me) {
-            let by = Some((attacker, after.san(reply))).filter(|_| visible(reply.from));
+            let by = visible(reply.from).then(|| (attacker, after.san(reply)));
             return Some(Explained { reason: Reason::Fork { by, targets }, key });
         }
     }
     if let Some(kind) = captured_piece(before, best_mv)
         && captured_piece(before, mv).is_none_or(|k| value(k) < value(kind))
     {
-        let kind = Some(kind).filter(|_| seen_before[best_mv.to]);
+        let kind = seen_before[best_mv.to].then_some(kind);
         return Some(Explained { reason: Reason::MissedCapture { kind, sq: best_mv.to }, key: None });
     }
     first.map(|(reply, _)| Explained {
-        reason: Reason::Threat { reply: Some(after.san(reply)).filter(|_| visible(reply.from)) },
+        reason: Reason::Threat { reply: visible(reply.from).then(|| after.san(reply)) },
         key: Some(reply),
     })
 }
@@ -387,7 +434,7 @@ fn find_fork(after: &Position, reply: Move, me: Color) -> Option<(Kind, [Kind; 2
     let worth = |k: Kind| if k == Kind::King { 10_000 } else { value(k) };
     let mut targets: Vec<Kind> = (0..64)
         .filter_map(|s| pos.board[s].filter(|p| p.color == me && p.kind != Kind::Pawn).map(|p| (s, p.kind)))
-        .filter(|&(s, k)| pos.attackers(s, me.opp()).contains(&reply.to) && (worth(k) > value(attacker) || !pos.is_attacked(s, me)))
+        .filter(|&(s, k)| pos.attackers(s, me.opp()).contains(&reply.to) && (worth(k) > worth(attacker) || !pos.is_attacked(s, me)))
         .map(|(_, k)| k)
         .collect();
     if targets.len() < 2 {
@@ -401,20 +448,24 @@ fn find_fork(after: &Position, reply: Move, me: Color) -> Option<(Kind, [Kind; 2
 /// either unprotected or attacked by a cheaper piece.
 fn can_be_won(pos: &Position, s: Square) -> bool {
     let Some(piece) = pos.board[s] else { return false };
-    let cheapest = pos.attackers(s, piece.color.opp()).iter().filter_map(|&a| pos.board[a].map(|p| value(p.kind))).min();
-    cheapest.is_some_and(|c| c < value(piece.kind) || !pos.is_attacked(s, piece.color))
+    let attackers: Vec<Kind> = pos.attackers(s, piece.color.opp()).iter().filter_map(|&a| pos.board[a].map(|p| p.kind)).collect();
+    if !pos.is_attacked(s, piece.color) {
+        return !attackers.is_empty();
+    }
+    // A protected piece is only lost to a cheaper attacker; the king can't
+    // take a protected piece at all.
+    attackers.iter().any(|&k| k != Kind::King && value(k) < value(piece.kind))
 }
 
 fn judge_move(
     before: &Position,
     mv: Move,
     history: &[u64],
-    fog: Fog,
-    already_warned: &[Square],
-    last_idea: Option<Idea>,
+    req: &TurnRequest,
     rng: &mut Rng,
     stop: &AtomicBool,
 ) -> Verdict {
+    let TurnRequest { fog, ref already_warned, last_idea, last_capture, .. } = *req;
     let scored = engine::analyze(before, history, COACH_DEPTH, COACH_TIME, stop);
     let mut v = Verdict {
         quality: "good",
@@ -424,7 +475,7 @@ fn judge_move(
         concern: None,
         missed_mate: false,
         castled: false,
-        won: None,
+        capture: None,
         promoted: false,
         chatty: false,
     };
@@ -452,7 +503,7 @@ fn judge_move(
         "excellent" => {}
         "good" => {
             v.castled = is_castle(before, mv);
-            v.won = captured_piece(before, mv).filter(|&k| k != Kind::Pawn);
+            v.capture = classify_capture(before, mv, last_capture);
             v.promoted = mv.promo.is_some();
             v.chatty = rng.next_f64() < 0.5;
         }
@@ -492,7 +543,12 @@ fn word_verdict(v: &Verdict, realized: bool, lang: Lang, me: Gender, p: &mut Pic
     let text = match v.quality {
         "excellent" => p.pick("excellent", lang.excellent(me)),
         "good" if v.castled => p.pick("castled", lang.castled()),
-        "good" if v.won.is_some() => p.pick("won_piece", lang.won_piece(v.won.unwrap())),
+        "good" if v.capture.is_some() => match v.capture.unwrap() {
+            Capture::Won(k) => p.pick("won_piece", lang.won_piece(k)),
+            Capture::TookBack(k) => p.pick("took_back", lang.took_back(k)),
+            Capture::Exchange { gave, got } => p.pick("exchange", lang.exchange(gave, got)),
+            Capture::GoodTrade { gave, got } => p.pick("good_trade", lang.good_trade(gave, got)),
+        },
         "good" if v.promoted => p.pick("promoted", lang.promoted()),
         "good" if v.chatty => p.pick("good", lang.good()),
         "good" => return None,
@@ -521,6 +577,7 @@ fn word_verdict(v: &Verdict, realized: bool, lang: Lang, me: Gender, p: &mut Pic
         }
     };
     let tone = match v.quality {
+        "good" if matches!(v.capture, Some(Capture::Exchange { .. })) => Tone::Info,
         "excellent" | "good" => Tone::Praise,
         "ok" | "inaccuracy" => Tone::Info,
         _ => Tone::Warning,
@@ -649,12 +706,47 @@ mod tests {
             game_over: false,
             already_warned: vec![],
             last_idea: None,
+            last_capture: None,
             seed: 7,
             phrases: Arc::new(Mutex::new(Picker::new(7))),
         };
         let r = run_turn(req, &AtomicBool::new(false));
         assert_eq!(r.summary.quality, Some("blunder"));
         assert!(r.reply.is_some());
+    }
+
+    #[test]
+    fn trading_queens_is_an_exchange_not_a_win() {
+        // White's queen takes the black queen on d8; the black king takes back.
+        let pos = Position::from_fen("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
+        let capture = classify_capture(&pos, mv("d1", "d8"), None);
+        assert_eq!(capture, Some(Capture::Exchange { gave: Kind::Queen, got: Kind::Queen }));
+        // An unprotected queen is simply won.
+        let pos = Position::from_fen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1").unwrap();
+        assert_eq!(classify_capture(&pos, mv("d1", "d5"), None), Some(Capture::Won(Kind::Queen)));
+        // A pawn for a protected knight is a good trade.
+        let pos = Position::from_fen("4k3/2p5/3n4/4P3/8/8/8/4K3 w - - 0 1").unwrap();
+        assert_eq!(classify_capture(&pos, mv("e5", "d6"), None), Some(Capture::GoodTrade { gave: Kind::Pawn, got: Kind::Knight }));
+        // The black knight just took White's knight on d4; the pawn takes back.
+        let pos = Position::from_fen("4k3/8/8/8/3n4/2P5/8/4K3 w - - 0 1").unwrap();
+        let d4 = parse_square("d4").unwrap();
+        assert_eq!(classify_capture(&pos, mv("c3", "d4"), Some((d4, Kind::Knight))), Some(Capture::TookBack(Kind::Knight)));
+        // Taking back only a pawn for a lost knight isn't "even again".
+        let pos = Position::from_fen("4k3/8/8/8/3p4/2P5/8/4K3 w - - 0 1").unwrap();
+        assert_eq!(classify_capture(&pos, mv("c3", "d4"), Some((d4, Kind::Knight))), None);
+    }
+
+    #[test]
+    fn protected_piece_is_safe_from_king_and_bigger_pieces() {
+        // White bishop on c2, protected by the king on b1, attacked by the black king.
+        let pos = Position::from_fen("8/8/8/8/8/3k4/2B5/1K6 w - - 0 1").unwrap();
+        assert!(threatened_pieces(&pos, Color::White).is_empty());
+        // ... or attacked by a rook, which is worth more.
+        let pos = Position::from_fen("6k1/8/8/8/8/2r5/2B5/1K6 w - - 0 1").unwrap();
+        assert!(threatened_pieces(&pos, Color::White).is_empty());
+        // Unprotected, it is in danger from the king too.
+        let pos = Position::from_fen("8/8/8/8/8/3k4/2B5/7K w - - 0 1").unwrap();
+        assert_eq!(threatened_pieces(&pos, Color::White).len(), 1);
     }
 
     #[test]
@@ -744,6 +836,7 @@ mod demo {
                 game_over: game.outcome().is_some(),
                 already_warned: warned.clone(),
                 last_idea,
+                last_capture: game.moves.len().checked_sub(2).and_then(|i| game.capture(i)),
                 seed: rng.next_u64(),
                 phrases: phrases.clone(),
             };

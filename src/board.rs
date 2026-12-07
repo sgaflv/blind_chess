@@ -292,7 +292,7 @@ impl Position {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn to_fen(&self) -> String {
+    pub fn to_fen(self) -> String {
         let mut fen = String::new();
         for rank in (0..8).rev() {
             let mut empty = 0;

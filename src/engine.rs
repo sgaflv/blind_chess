@@ -185,7 +185,7 @@ impl<'a> Searcher<'a> {
 
     fn check_time(&mut self) -> bool {
         self.nodes += 1;
-        if self.nodes % 2048 == 0 && (Instant::now() >= self.deadline || self.stop.load(Ordering::Relaxed)) {
+        if self.nodes.is_multiple_of(2048) && (Instant::now() >= self.deadline || self.stop.load(Ordering::Relaxed)) {
             self.aborted = true;
         }
         self.aborted
