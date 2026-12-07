@@ -13,7 +13,7 @@ use game::{Game, Outcome};
 use i18n::Lang;
 use speech::Speaker;
 use macroquad::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -42,25 +42,64 @@ const PROMO_CHOICES: [Kind; 4] = [Kind::Queen, Kind::Rook, Kind::Bishop, Kind::K
 /// texts. License: assets/DejaVuSans-LICENSE.txt.
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 
+/// Size of the layout. Everything is drawn in these units and scaled to
+/// fit the window (see `view`).
+const VIEW_W: f32 = PANEL_X + PANEL_W + 24.0;
+const VIEW_H: f32 = BOARD_BOTTOM + BOARD_Y;
+
 thread_local! {
     static FONT: RefCell<Option<Font>> = const { RefCell::new(None) };
+    /// Screen pixels per layout unit, so text is rasterized at its real size.
+    static TEXT_SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
 
 fn font() -> Option<Font> {
     FONT.with(|f| f.borrow().clone())
 }
 
+/// A camera showing the whole layout as large as the window allows,
+/// centered and with its proportions kept; and its scale.
+fn view() -> (Camera2D, f32) {
+    let (sw, sh) = (screen_width(), screen_height());
+    let scale = (sw / VIEW_W).min(sh / VIEW_H).max(0.01);
+    let (w, h) = (sw / scale, sh / scale);
+    let mut camera = Camera2D::from_display_rect(Rect::new((VIEW_W - w) / 2.0, (VIEW_H - h) / 2.0, w, h));
+    // from_display_rect has y pointing up on screen; the layout has y down.
+    camera.zoom.y = -camera.zoom.y;
+    (camera, scale)
+}
+
+/// The mouse position in layout units.
+fn mouse() -> (f32, f32) {
+    let p = view().0.screen_to_world(mouse_position().into());
+    (p.x, p.y)
+}
+
+/// Font size in pixels and the scale that brings it back to `size` layout
+/// units. The scale is rounded so resizing doesn't fill the glyph cache.
+fn text_size(size: f32) -> (u16, f32) {
+    let scale = TEXT_SCALE.with(|s| s.get());
+    let px = (size * (scale * 4.0).round().max(1.0) / 4.0).round().max(1.0);
+    (px as u16, size / px)
+}
+
 fn draw_label(text: &str, x: f32, y: f32, size: f32, color: Color) {
     let font = font();
-    draw_text_ex(text, x, y, TextParams { font: font.as_ref(), font_size: size as u16, color, ..Default::default() });
+    let (font_size, font_scale) = text_size(size);
+    draw_text_ex(text, x, y, TextParams { font: font.as_ref(), font_size, font_scale, color, ..Default::default() });
+}
+
+fn measure(text: &str, size: f32) -> TextDimensions {
+    let (font_size, font_scale) = text_size(size);
+    measure_text(text, font().as_ref(), font_size, font_scale)
 }
 
 fn window_conf() -> Conf {
     Conf {
         window_title: "Blind Chess".to_owned(),
-        window_width: (PANEL_X + PANEL_W + 24.0) as i32,
-        window_height: (BOARD_BOTTOM + BOARD_Y) as i32,
-        window_resizable: false,
+        window_width: VIEW_W as i32,
+        window_height: VIEW_H as i32,
+        window_resizable: true,
         ..Default::default()
     }
 }
@@ -438,7 +477,7 @@ impl App {
     // ---- input -------------------------------------------------------------
 
     fn handle_input(&mut self) {
-        let (mx, my) = mouse_position();
+        let (mx, my) = mouse();
         let pressed = is_mouse_button_pressed(MouseButton::Left);
         let released = is_mouse_button_released(MouseButton::Left);
 
@@ -533,7 +572,7 @@ impl App {
         let last = self.game.last_move();
         let check_sq = pos.king_square(pos.side).filter(|_| pos.in_check(pos.side));
         let hint = self.hint.as_ref().filter(|h| h.hash == pos.hash());
-        let (mx, my) = mouse_position();
+        let (mx, my) = mouse();
 
         for s in 0..64 {
             let (x, y) = self.square_origin(s);
@@ -608,7 +647,7 @@ impl App {
             draw_label(self.lang.check(), PANEL_X, BOARD_Y + 86.0, 22.0, Color::new(1.0, 0.45, 0.4, 1.0));
         }
 
-        let (mx, my) = mouse_position();
+        let (mx, my) = mouse();
         let buttons = self.buttons();
         for (_, rect, label) in &buttons {
             let hover = rect.contains(vec2(mx, my));
@@ -616,12 +655,12 @@ impl App {
             draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
             draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.0, Color::new(0.45, 0.47, 0.52, 1.0));
             let size = if label.chars().count() == 1 { 28 } else { 17 };
-            let dims = measure_text(label, font().as_ref(), size, 1.0);
+            let dims = measure(label, size as f32);
             draw_label(label, rect.x + (rect.w - dims.width) / 2.0, rect.y + rect.h / 2.0 + dims.height / 2.0, size as f32, TEXT);
         }
         let level_row = buttons.last().unwrap().1;
         let level = self.lang.level_line(self.level);
-        let dims = measure_text(&level, font().as_ref(), 20, 1.0);
+        let dims = measure(&level, 20.0);
         draw_label(&level, PANEL_X + (PANEL_W - dims.width) / 2.0, level_row.y + 25.0, 20.0, TEXT);
 
         // Coach messages, newest at the bottom.
@@ -655,7 +694,7 @@ impl App {
 
     fn draw_promotion(&self) {
         draw_rectangle(BOARD_X, BOARD_Y, 8.0 * SQ, 8.0 * SQ, Color::new(0.0, 0.0, 0.0, 0.5));
-        let (mx, my) = mouse_position();
+        let (mx, my) = mouse();
         for (kind, r) in self.promo_rects() {
             let hover = r.contains(vec2(mx, my));
             draw_rectangle(r.x, r.y, r.w, r.h, if hover { LIGHT } else { Color::new(0.85, 0.85, 0.85, 1.0) });
@@ -663,7 +702,7 @@ impl App {
             render::draw_piece(Piece::new(self.human, kind), r.x, r.y, SQ);
         }
         let msg = self.lang.choose_promotion();
-        let dims = measure_text(msg, font().as_ref(), 24, 1.0);
+        let dims = measure(msg, 24.0);
         draw_label(msg, BOARD_X + 4.0 * SQ - dims.width / 2.0, BOARD_Y + 3.5 * SQ - 16.0, 24.0, WHITE);
     }
 }
@@ -693,7 +732,7 @@ fn wrap(text: &str, width: f32, size: u16) -> Vec<String> {
     let mut current = String::new();
     for word in text.split_whitespace() {
         let candidate = if current.is_empty() { word.to_owned() } else { format!("{current} {word}") };
-        if !current.is_empty() && measure_text(&candidate, font().as_ref(), size, 1.0).width > width {
+        if !current.is_empty() && measure(&candidate, size as f32).width > width {
             lines.push(std::mem::replace(&mut current, word.to_owned()));
         } else {
             current = candidate;
@@ -718,6 +757,9 @@ async fn main() {
         if app.job.is_none() && app.game.pos.side != app.human && app.game.outcome().is_none() {
             app.start_turn(None);
         }
+        let (camera, scale) = view();
+        TEXT_SCALE.with(|s| s.set(scale));
+        set_camera(&camera);
         app.draw();
         next_frame().await;
     }
